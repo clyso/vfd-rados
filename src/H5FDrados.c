@@ -28,6 +28,7 @@
  * applications already expect (H5Fflush plus a barrier).
  */
 #include "H5FDrados.h"
+#include "rados_index.h"
 
 #include <H5FDdevelop.h>
 #include <H5PLextern.h>
@@ -201,6 +202,8 @@ static void set_key(H5FD_rados_fapl_t *fa, const char *k, const char *v)
         fa->writeback = !(strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 || strcasecmp(v, "off") == 0);
     else if (!strcmp(k, "locking"))
         fa->locking = !(strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 || strcasecmp(v, "off") == 0);
+    else if (!strcmp(k, "index"))
+        fa->index = !(strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 || strcasecmp(v, "off") == 0);
     else if (!strcmp(k, "mpi"))
         fa->mpi = !(strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 || strcasecmp(v, "off") == 0);
     else if (debug_level())
@@ -215,6 +218,7 @@ static void apply_config_str(H5FD_rados_fapl_t *fa, const char *str)
     parsed.locking   = -1;
     parsed.writeback = -1;
     parsed.mpi       = -1;
+    parsed.index     = -1;
 
     char *dup = strdup(str), *save = NULL;
     for (char *tok = strtok_r(dup, ";,", &save); tok; tok = strtok_r(NULL, ";,", &save)) {
@@ -236,6 +240,7 @@ static void apply_config_str(H5FD_rados_fapl_t *fa, const char *str)
     if (fa->locking < 0)  fa->locking = parsed.locking;
     if (fa->writeback < 0) fa->writeback = parsed.writeback;
     if (fa->mpi < 0)       fa->mpi = parsed.mpi;
+    if (fa->index < 0)     fa->index = parsed.index;
 }
 
 static void apply_env(H5FD_rados_fapl_t *fa)
@@ -268,6 +273,7 @@ static int resolve_fapl(hid_t fapl_id, H5FD_rados_fapl_t *out)
     out->locking   = -1;
     out->writeback = -1;
     out->mpi       = -1;
+    out->index     = -1;
     if (fapl_id != H5P_DEFAULT && fapl_id != H5I_INVALID_HID)
         H5E_BEGIN_TRY /* no driver info when set by name with a config string */
         {
@@ -302,6 +308,8 @@ static int resolve_fapl(hid_t fapl_id, H5FD_rados_fapl_t *out)
         out->locking = 1;
     if (out->writeback < 0)
         out->writeback = 1;
+    if (out->index < 0)
+        out->index = 1;
 #ifdef H5_HAVE_PARALLEL
     if (out->mpi < 0)
         out->mpi = out->has_comm;
@@ -396,6 +404,16 @@ static int read_u64_xattr(rados_ioctx_t io, const char *oid, const char *key, ui
     return 0;
 }
 
+/* The index is a convenience: report a failure, never fail the I/O. */
+static void index_update(H5FD_rados_t *f)
+{
+    if (!f->fa.index || f->rank != 0)
+        return;
+    int r = rindex_put(f->io, f->name, f->eof, f->su, rindex_now_ms());
+    if (r < 0 && debug_level())
+        fprintf(stderr, "h5fd-rados: updating %s for %s: %s\n", RADOS_INDEX_OID, f->name, strerror(-r));
+}
+
 static int persist_size(H5FD_rados_t *f)
 {
     unsigned char buf[8];
@@ -408,6 +426,7 @@ static int persist_size(H5FD_rados_t *f)
         return -1;
     }
     f->stored_size = f->eof;
+    index_update(f);
     return 0;
 }
 
@@ -730,6 +749,8 @@ static int open_meta(H5FD_rados_t *f, unsigned flags, uint64_t *sizep)
             return -1;
         }
         size = 0;
+        f->eof = 0;
+        index_update(f);
     }
     *sizep = size;
     return 0;
@@ -1460,6 +1481,8 @@ static herr_t H5FD__rados_delete(const char *name, hid_t fapl_id)
         ERR(H5E_CANTDELETEFILE, "removing %s: %s", f.oid0, strerror(-r));
         ret = -1;
     }
+    if (f.fa.index && (r = rindex_del(f.io, obj)) < 0 && debug_level())
+        fprintf(stderr, "h5fd-rados: removing %s from %s: %s\n", obj, RADOS_INDEX_OID, strerror(-r));
 out:
     free(f.oid0);
     rados_ioctx_destroy(f.io);
@@ -1573,6 +1596,7 @@ herr_t H5Pset_fapl_rados(hid_t fapl_id, const H5FD_rados_fapl_t *fa)
         def.locking   = -1;
         def.writeback = -1;
         def.mpi       = -1;
+        def.index     = -1;
         fa          = &def;
     }
     hid_t id = H5FD_rados_init();
@@ -1591,6 +1615,7 @@ herr_t H5Pset_fapl_rados_mpi(hid_t fapl_id, const H5FD_rados_fapl_t *fa, MPI_Com
         memset(&v, 0, sizeof v);
         v.locking   = -1;
         v.writeback = -1;
+        v.index     = -1;
     }
     v.mpi      = 1;
     v.has_comm = 1;

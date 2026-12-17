@@ -18,3 +18,9 @@ target_link_options(h5fd_rados PRIVATE -Wl,-z,nodelete)
 
 add_executable(h5rados_test tests/h5rados_test.c)
 target_link_libraries(h5rados_test h5fd_rados ${HDF5_LIBRARY} m)
+
+# h5rados: ls/stat/get/put/rm/reindex for files in a pool (librados only)
+add_executable(h5rados tools/h5rados.c)
+target_include_directories(h5rados PRIVATE src ${RADOS_INCLUDE_DIR})
+target_link_libraries(h5rados ${RADOS_LIBRARY})
+target_compile_options(h5rados PRIVATE -Wall -Wextra)

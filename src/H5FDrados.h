@@ -25,6 +25,7 @@ typedef struct H5FD_rados_fapl_t {
     int      locking;                       /* -1 default, 0 off, 1 on */
     int      writeback;                     /* -1 default, 0 off, 1 on */
     int      mpi;                           /* -1 default, 0 off, 1 on (parallel builds) */
+    int      index;                         /* -1 default (on), 0 off: keep h5rados.index */
 #ifdef H5_HAVE_PARALLEL
     int      has_comm;                      /* comm below set by H5Pset_fapl_rados_mpi() */
     MPI_Comm comm;                          /* otherwise MPI_COMM_WORLD when mpi=1 */
