@@ -123,6 +123,17 @@ static void fmt_time(char *buf, size_t n, uint64_t ms)
 
 /* ---------------------------------------------------------------- ls */
 
+typedef struct {
+    char         *key;
+    unsigned char val[RADOS_INDEX_VAL_LEN];
+    int           hasval;
+} ent_t;
+
+static int cmp_ent(const void *a, const void *b)
+{
+    return strcmp(((const ent_t *)a)->key, ((const ent_t *)b)->key);
+}
+
 static int cmd_ls(int argc, char **argv)
 {
     int         lng = 0, rec = 0, opt;
@@ -158,55 +169,86 @@ static int cmd_ls(int argc, char **argv)
     }
 
     size_t plen = strlen(prefix);
-    char   after[1024] = "", lastdir[1024] = "";
-    long   nfiles = 0, ndirs = 0;
-    for (;;) {
-        rados_omap_iter_t it;
-        int               rval = 0;
-        unsigned char     more = 0;
-        rados_read_op_t   op   = rados_create_read_op();
-        rados_read_op_omap_get_vals2(op, after, prefix, 1000, &it, &more, &rval);
-        int r = rados_read_op_operate(op, io, RADOS_INDEX_OID, 0);
-        rados_release_read_op(op);
-        if (r == -ENOENT) {
-            fprintf(stderr, "h5rados: no %s in pool %s%s%s; run 'h5rados reindex'\n", RADOS_INDEX_OID, pool,
-                    nspace[0] ? " namespace " : "", nspace);
-            return 1;
-        }
-        if (r < 0)
-            die("reading the index", r);
-        char  *key, *val;
-        size_t vlen;
-        int    n = 0;
-        while (rados_omap_get_next(it, &key, &val, &vlen) == 0 && key) {
-            n++;
-            snprintf(after, sizeof after, "%s", key);
-            const char *rest  = key + plen;
-            const char *slash = rec ? NULL : strchr(rest, '/');
-            if (slash) {
-                size_t dl = (size_t)(slash - rest) + 1;
-                if (strlen(lastdir) != dl || strncmp(lastdir, rest, dl)) {
-                    snprintf(lastdir, sizeof lastdir, "%.*s", (int)dl, rest);
-                    printf(lng ? "%10s  %s%s\n" : "%.0s%s%s\n", "-", prefix, lastdir);
-                    ndirs++;
+
+    /* gather the matching entries of every shard, then sort them */
+    ent_t *ents = NULL;
+    size_t nents = 0, cap = 0;
+    int    missing = 0;
+    for (unsigned sh = 0; sh < RADOS_INDEX_SHARDS; sh++) {
+        char oid[RADOS_INDEX_OIDLEN], after[1024] = "";
+        rindex_shard_oid(sh, oid);
+        for (;;) {
+            rados_omap_iter_t it;
+            int               rval = 0;
+            unsigned char     more = 0;
+            rados_read_op_t   op   = rados_create_read_op();
+            rados_read_op_omap_get_vals2(op, after, prefix, 1000, &it, &more, &rval);
+            int r = rados_read_op_operate(op, io, oid, 0);
+            rados_release_read_op(op);
+            if (r == -ENOENT) {
+                missing++;
+                break;
+            }
+            if (r < 0)
+                die("reading the index", r);
+            char  *key, *val;
+            size_t vlen;
+            int    n = 0;
+            while (rados_omap_get_next(it, &key, &val, &vlen) == 0 && key) {
+                n++;
+                snprintf(after, sizeof after, "%s", key);
+                if (nents == cap) {
+                    cap  = cap ? cap * 2 : 1024;
+                    ents = realloc(ents, cap * sizeof *ents);
                 }
-                continue;
+                ents[nents].key    = strdup(key);
+                ents[nents].hasval = vlen >= RADOS_INDEX_VAL_LEN;
+                if (ents[nents].hasval)
+                    memcpy(ents[nents].val, val, RADOS_INDEX_VAL_LEN);
+                nents++;
             }
-            if (lng && vlen >= RADOS_INDEX_VAL_LEN) {
-                char h[32], t[32], s[32];
-                human(h, sizeof h, rindex_get_le64((unsigned char *)val));
-                human(s, sizeof s, rindex_get_le64((unsigned char *)val + 8));
-                fmt_time(t, sizeof t, rindex_get_le64((unsigned char *)val + 16));
-                printf("%10s  %s  su=%-5s %s\n", h, t, s, key);
-            }
-            else
-                printf("%s\n", key);
-            nfiles++;
+            rados_omap_get_end(it);
+            if (!more || n == 0)
+                break;
         }
-        rados_omap_get_end(it);
-        if (!more || n == 0)
-            break;
     }
+    if (missing == RADOS_INDEX_SHARDS) {
+        fprintf(stderr, "h5rados: no index in pool %s%s%s; run 'h5rados reindex'\n", pool,
+                nspace[0] ? " namespace " : "", nspace);
+        return 1;
+    }
+    if (nents)
+        qsort(ents, nents, sizeof *ents, cmp_ent);
+
+    char lastdir[1024] = "";
+    long nfiles = 0, ndirs = 0;
+    for (size_t e = 0; e < nents; e++) {
+        const char *key   = ents[e].key;
+        const char *rest  = key + plen;
+        const char *slash = rec ? NULL : strchr(rest, '/');
+        if (slash) {
+            size_t dl = (size_t)(slash - rest) + 1;
+            if (strlen(lastdir) != dl || strncmp(lastdir, rest, dl)) {
+                snprintf(lastdir, sizeof lastdir, "%.*s", (int)dl, rest);
+                printf(lng ? "%10s  %s%s\n" : "%.0s%s%s\n", "-", prefix, lastdir);
+                ndirs++;
+            }
+            continue;
+        }
+        if (lng && ents[e].hasval) {
+            char h[32], t[32], su[32];
+            human(h, sizeof h, rindex_get_le64(ents[e].val));
+            human(su, sizeof su, rindex_get_le64(ents[e].val + 8));
+            fmt_time(t, sizeof t, rindex_get_le64(ents[e].val + 16));
+            printf("%10s  %s  su=%-5s %s\n", h, t, su, key);
+        }
+        else
+            printf("%s\n", key);
+        nfiles++;
+    }
+    for (size_t e = 0; e < nents; e++)
+        free(ents[e].key);
+    free(ents);
     fflush(stdout);
     if (lng)
         fprintf(stderr, "%ld file(s), %ld dir(s)\n", nfiles, ndirs);
@@ -270,7 +312,9 @@ static int cmd_stat(int argc, char **argv)
         const char       *keys[1] = {name};
         rados_read_op_t   op      = rados_create_read_op();
         rados_read_op_omap_get_vals_by_keys(op, keys, 1, &it, &rval);
-        r = rados_read_op_operate(op, io, RADOS_INDEX_OID, 0);
+        char ioid[RADOS_INDEX_OIDLEN];
+        rindex_oid(name, ioid);
+        r = rados_read_op_operate(op, io, ioid, 0);
         rados_release_read_op(op);
         char  *key = NULL, *val = NULL;
         size_t vlen = 0;
@@ -518,10 +562,18 @@ static int cmd_reindex(int argc, char **argv)
     int              r = rados_nobjects_list_open(io, &lc);
     if (r < 0)
         die("listing the pool", r);
-    /* rebuild into a fresh index: drop the old one first */
-    r = rados_remove(io, RADOS_INDEX_OID);
-    if (r < 0 && r != -ENOENT)
-        die("removing the old index", r);
+    /* rebuild into a fresh index: drop the old one first (and the single
+     * pre-shard object, if one is left over) */
+    for (unsigned sh = 0; sh <= RADOS_INDEX_SHARDS; sh++) {
+        char oid[RADOS_INDEX_OIDLEN];
+        if (sh < RADOS_INDEX_SHARDS)
+            rindex_shard_oid(sh, oid);
+        else
+            snprintf(oid, sizeof oid, "h5rados.index");
+        r = rados_remove(io, oid);
+        if (r < 0 && r != -ENOENT)
+            die("removing the old index", r);
+    }
     const char *entry, *key, *ns;
     long        nobj = 0, nfiles = 0, bad = 0;
     size_t      sfx  = strlen(STRIPE0_SFX);

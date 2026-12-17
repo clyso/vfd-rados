@@ -362,6 +362,9 @@ typedef struct H5FD_rados_t {
     struct batch_s   *wb; /* write-behind: single writes in flight */
     int               detached; /* flushed and cut off by the exit handler */
     char              cookie[64];
+    int               idx_pending; /* an index update in flight */
+    rados_completion_t idx_c;
+    rados_write_op_t   idx_op;
     int               par;  /* parallel mode: shared file across comm */
     int               rank; /* 0 when not parallel */
     int               nranks;
@@ -404,14 +407,32 @@ static int read_u64_xattr(rados_ioctx_t io, const char *oid, const char *key, ui
     return 0;
 }
 
-/* The index is a convenience: report a failure, never fail the I/O. */
+/* The index is a convenience: report a failure, never fail the I/O. Its
+ * updates are asynchronous and overlap the file's own operations; the last
+ * one is waited for at close. */
+static void index_wait(H5FD_rados_t *f)
+{
+    if (!f->idx_pending)
+        return;
+    rados_aio_wait_for_complete(f->idx_c);
+    int r = rados_aio_get_return_value(f->idx_c);
+    rados_aio_release(f->idx_c);
+    rados_release_write_op(f->idx_op);
+    f->idx_pending = 0;
+    if (r < 0 && debug_level())
+        fprintf(stderr, "h5fd-rados: updating %s for %s: %s\n", "h5rados index", f->name, strerror(-r));
+}
+
 static void index_update(H5FD_rados_t *f)
 {
     if (!f->fa.index || f->rank != 0)
         return;
-    int r = rindex_put(f->io, f->name, f->eof, f->su, rindex_now_ms());
-    if (r < 0 && debug_level())
-        fprintf(stderr, "h5fd-rados: updating %s for %s: %s\n", RADOS_INDEX_OID, f->name, strerror(-r));
+    index_wait(f); /* updates of one file stay in order */
+    int r = rindex_put_aio(f->io, f->name, f->eof, f->su, rindex_now_ms(), &f->idx_op, &f->idx_c);
+    if (r == 0)
+        f->idx_pending = 1;
+    else if (debug_level())
+        fprintf(stderr, "h5fd-rados: updating %s for %s: %s\n", "h5rados index", f->name, strerror(-r));
 }
 
 static int persist_size(H5FD_rados_t *f)
@@ -844,6 +865,7 @@ fail:
             MPI_Comm_free(&f->hcomm);
         }
 #endif
+        index_wait(f);
         if (f->io)
             rados_ioctx_destroy(f->io);
         free(f->name);
@@ -881,6 +903,7 @@ static herr_t file_release(H5FD_rados_t *f)
         rados_unlock(f->io, f->oid0, LOCK_NAME, f->cookie);
         f->locked = 0;
     }
+    index_wait(f);
     rados_ioctx_destroy(f->io);
     f->io = NULL;
     return ret;
@@ -1482,7 +1505,7 @@ static herr_t H5FD__rados_delete(const char *name, hid_t fapl_id)
         ret = -1;
     }
     if (f.fa.index && (r = rindex_del(f.io, obj)) < 0 && debug_level())
-        fprintf(stderr, "h5fd-rados: removing %s from %s: %s\n", obj, RADOS_INDEX_OID, strerror(-r));
+        fprintf(stderr, "h5fd-rados: removing %s from %s: %s\n", obj, "h5rados index", strerror(-r));
 out:
     free(f.oid0);
     rados_ioctx_destroy(f.io);

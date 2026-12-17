@@ -42,4 +42,4 @@ timeout 60 ~/hdf5/bin/h5delete runs/2026-12-17/step2.h5 2>/dev/null || timeout 6
 import ctypes; lib=ctypes.CDLL(\"/home/h5rados/hdf5/lib/libhdf5.so\"); lib.H5open(); print(\"H5Fdelete rc\", lib.H5Fdelete(b\"runs/2026-12-17/step2.h5\", ctypes.c_long(0)))" 2>&1 | grep -v dangerous
 $T ls runs/2026-12-17/
 echo "### lose the index, rebuild it"
-$R rm h5rados.index; $T ls 2>&1 | head -2; $T reindex; $T ls -R
+for i in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do $R rm h5rados.index.0$i 2>/dev/null; done; $T ls 2>&1 | head -2; $T reindex; $T ls -R
