@@ -11,7 +11,10 @@
  *   get NAME LOCALFILE      copy out to a local file (then any tool opens it)
  *   put LOCALFILE NAME      copy a local file in  [-s stripe_unit] [-f]
  *   rm [-f] NAME...         remove (refuses a locked file without -f)
- *   reindex                 rebuild h5rados.index from a scan of the namespace
+ *   reindex                 rebuild the index from a scan of the namespace
+ *   reshard [-t KEYS]       split directories whose fragments hold over KEYS
+ *   check                   verify the index against the files and its layout
+ *   mkdir [-f FRAGS] DIR    make DIR with FRAGS index fragments, for many writers
  *
  * Pool, namespace, conf and id default as in the driver: $H5FD_RADOS_POOL
  * (else "hdf5"), $H5FD_RADOS_NAMESPACE, $CEPH_CONF, $H5FD_RADOS_ID. A NAME
@@ -123,136 +126,230 @@ static void fmt_time(char *buf, size_t n, uint64_t ms)
 
 /* ---------------------------------------------------------------- ls */
 
+/* One fragment of a directory, read a page at a time. */
 typedef struct {
-    char         *key;
-    unsigned char val[RADOS_INDEX_VAL_LEN];
-    int           hasval;
-} ent_t;
+    char           oid[RIDX_OIDLEN];
+    char           after[1024];
+    char         **keys;
+    unsigned char *vals; /* RIDX_VAL_LEN each */
+    int            n, pos, done;
+} frag_rd_t;
 
-static int cmp_ent(const void *a, const void *b)
+static void fr_free(frag_rd_t *f)
 {
-    return strcmp(((const ent_t *)a)->key, ((const ent_t *)b)->key);
+    for (int i = 0; i < f->n; i++)
+        free(f->keys[i]);
+    free(f->keys);
+    free(f->vals);
+    f->keys = NULL;
+    f->vals = NULL;
+    f->n = f->pos = 0;
+}
+
+/* Make f->pos < f->n unless the fragment is exhausted. */
+static int fr_fill(frag_rd_t *f)
+{
+    if (f->pos < f->n || f->done)
+        return 0;
+    fr_free(f);
+    rados_omap_iter_t it;
+    int               rval = 0;
+    unsigned char     more = 0;
+    rados_read_op_t   op   = rados_create_read_op();
+    rados_read_op_omap_get_vals2(op, f->after, "", 1000, &it, &more, &rval);
+    int r = rados_read_op_operate(op, io, f->oid, 0);
+    rados_release_read_op(op);
+    if (r == -ENOENT) {
+        f->done = 1;
+        return 0;
+    }
+    if (r < 0)
+        return r;
+    f->keys = malloc(1000 * sizeof *f->keys);
+    f->vals = calloc(1000, RIDX_VAL_LEN);
+    char  *key, *val;
+    size_t klen, vlen;
+    while (f->n < 1000 && rados_omap_get_next2(it, &key, &val, &klen, &vlen) == 0 && key) {
+        f->keys[f->n] = strndup(key, klen);
+        memcpy(f->vals + (size_t)f->n * RIDX_VAL_LEN, val, vlen < RIDX_VAL_LEN ? vlen : RIDX_VAL_LEN);
+        snprintf(f->after, sizeof f->after, "%s", f->keys[f->n]);
+        f->n++;
+    }
+    rados_omap_get_end(it);
+    if (!more || f->n == 0)
+        f->done = 1;
+    return 0;
+}
+
+typedef int (*visit_fn)(const char *path, const unsigned char *val, void *ctx);
+
+/* Visit the entries of directory dir in name order: a streaming merge of its
+ * fragments, a page of each in memory at a time. Duplicates (an entry being
+ * moved by a split) are visited once. -ENOENT if dir has no index. */
+static int walk_dir(const char *dir, visit_fn fn, void *ctx)
+{
+    uint64_t n = 0;
+    int      r = rindex_read_nfrags(io, dir, &n);
+    if (r < 0)
+        return r;
+    if (n == 0)
+        return -ENOENT;
+    frag_rd_t *fr = calloc(n, sizeof *fr);
+    for (uint64_t k = 0; k < n; k++)
+        rindex_frag_oid(dir, k, fr[k].oid);
+    for (;;) {
+        int best = -1;
+        for (uint64_t k = 0; k < n; k++) {
+            if ((r = fr_fill(&fr[k])) < 0)
+                goto out;
+            if (fr[k].pos < fr[k].n &&
+                (best < 0 || strcmp(fr[k].keys[fr[k].pos], fr[best].keys[fr[best].pos]) < 0))
+                best = (int)k;
+        }
+        if (best < 0)
+            break;
+        char path[2048];
+        char *key = fr[best].keys[fr[best].pos];
+        snprintf(path, sizeof path, "%s%s%s", dir, dir[0] ? "/" : "", key);
+        unsigned char val[RIDX_VAL_LEN];
+        memcpy(val, fr[best].vals + (size_t)fr[best].pos * RIDX_VAL_LEN, RIDX_VAL_LEN);
+        /* skip this key in every fragment (a split may hold it twice) */
+        char *dup = strdup(key);
+        for (uint64_t k = 0; k < n; k++)
+            if (fr[k].pos < fr[k].n && !strcmp(fr[k].keys[fr[k].pos], dup))
+                fr[k].pos++;
+        free(dup);
+        if ((r = fn(path, val, ctx)) < 0)
+            goto out;
+    }
+    r = 0;
+out:
+    for (uint64_t k = 0; k < n; k++)
+        fr_free(&fr[k]);
+    free(fr);
+    return r;
+}
+
+typedef struct {
+    int  lng, rec;
+    long nfiles, ndirs;
+} ls_ctx_t;
+
+static void print_entry(const char *path, const unsigned char *val, int lng)
+{
+    if (val[0] == 'd') {
+        if (lng)
+            printf("%10s  %16s  %-9s %s/\n", "-", "", "", path);
+        else
+            printf("%s/\n", path);
+        return;
+    }
+    if (lng) {
+        char h[32], t[32], su[32];
+        human(h, sizeof h, rindex_get_le64(val + 1));
+        human(su, sizeof su, rindex_get_le64(val + 9));
+        fmt_time(t, sizeof t, rindex_get_le64(val + 17));
+        printf("%10s  %s  su=%-5s %s\n", h, t, su, path);
+    }
+    else
+        printf("%s\n", path);
+}
+
+static int ls_visit(const char *path, const unsigned char *val, void *_c)
+{
+    ls_ctx_t *c = _c;
+    print_entry(path, val, c->lng);
+    if (val[0] == 'd') {
+        c->ndirs++;
+        if (c->rec) {
+            int r = walk_dir(path, ls_visit, c);
+            if (r < 0 && r != -ENOENT)
+                return r;
+        }
+    }
+    else
+        c->nfiles++;
+    return 0;
 }
 
 static int cmd_ls(int argc, char **argv)
 {
-    int         lng = 0, rec = 0, opt;
-    const char *arg = "";
-    optind      = 1;
+    ls_ctx_t c = {0, 0, 0, 0};
+    int      opt;
+    optind   = 1;
     while ((opt = getopt(argc, argv, "lR")) != -1) {
         if (opt == 'l')
-            lng = 1;
+            c.lng = 1;
         else if (opt == 'R')
-            rec = 1;
+            c.rec = 1;
         else
             return 2;
     }
-    if (optind < argc)
-        arg = norm(argv[optind]);
+    char path[1024];
+    snprintf(path, sizeof path, "%s", optind < argc ? norm(argv[optind]) : "");
+    while (path[0] && path[strlen(path) - 1] == '/')
+        path[strlen(path) - 1] = '\0';
 
-    char prefix[1024];
-    snprintf(prefix, sizeof prefix, "%s", arg);
-    /* "run1" lists the file run1 if there is one, else the directory run1/ */
-    if (prefix[0] && prefix[strlen(prefix) - 1] != '/') {
-        uint64_t size, su;
-        if (file_meta(prefix, &size, &su) == 0) {
-            if (lng) {
-                char h[32];
-                human(h, sizeof h, size);
-                printf("%10s  %s\n", h, prefix);
-            }
-            else
-                printf("%s\n", prefix);
-            return 0;
-        }
-        strncat(prefix, "/", sizeof prefix - strlen(prefix) - 1);
+    /* a file? */
+    uint64_t size, su;
+    if (path[0] && file_meta(path, &size, &su) == 0) {
+        unsigned char v[RIDX_VAL_LEN];
+        rindex_val(v, 'f', size, su, 0);
+        print_entry(path, v, 0);
+        if (c.lng)
+            fprintf(stderr, "(use 'h5rados stat %s' for details)\n", path);
+        return 0;
     }
-
-    size_t plen = strlen(prefix);
-
-    /* gather the matching entries of every shard, then sort them */
-    ent_t *ents = NULL;
-    size_t nents = 0, cap = 0;
-    int    missing = 0;
-    for (unsigned sh = 0; sh < RADOS_INDEX_SHARDS; sh++) {
-        char oid[RADOS_INDEX_OIDLEN], after[1024] = "";
-        rindex_shard_oid(sh, oid);
-        for (;;) {
-            rados_omap_iter_t it;
-            int               rval = 0;
-            unsigned char     more = 0;
-            rados_read_op_t   op   = rados_create_read_op();
-            rados_read_op_omap_get_vals2(op, after, prefix, 1000, &it, &more, &rval);
-            int r = rados_read_op_operate(op, io, oid, 0);
-            rados_release_read_op(op);
-            if (r == -ENOENT) {
-                missing++;
-                break;
-            }
-            if (r < 0)
-                die("reading the index", r);
-            char  *key, *val;
-            size_t vlen;
-            int    n = 0;
-            while (rados_omap_get_next(it, &key, &val, &vlen) == 0 && key) {
-                n++;
-                snprintf(after, sizeof after, "%s", key);
-                if (nents == cap) {
-                    cap  = cap ? cap * 2 : 1024;
-                    ents = realloc(ents, cap * sizeof *ents);
-                }
-                ents[nents].key    = strdup(key);
-                ents[nents].hasval = vlen >= RADOS_INDEX_VAL_LEN;
-                if (ents[nents].hasval)
-                    memcpy(ents[nents].val, val, RADOS_INDEX_VAL_LEN);
-                nents++;
-            }
-            rados_omap_get_end(it);
-            if (!more || n == 0)
-                break;
-        }
-    }
-    if (missing == RADOS_INDEX_SHARDS) {
-        fprintf(stderr, "h5rados: no index in pool %s%s%s; run 'h5rados reindex'\n", pool,
-                nspace[0] ? " namespace " : "", nspace);
+    int r = walk_dir(path, ls_visit, &c);
+    fflush(stdout);
+    if (r == -ENOENT) {
+        if (path[0])
+            fprintf(stderr, "h5rados: %s: no such file or directory\n", path);
+        else
+            fprintf(stderr, "h5rados: no index in pool %s%s%s; run 'h5rados reindex'\n", pool,
+                    nspace[0] ? " namespace " : "", nspace);
         return 1;
     }
-    if (nents)
-        qsort(ents, nents, sizeof *ents, cmp_ent);
-
-    char lastdir[1024] = "";
-    long nfiles = 0, ndirs = 0;
-    for (size_t e = 0; e < nents; e++) {
-        const char *key   = ents[e].key;
-        const char *rest  = key + plen;
-        const char *slash = rec ? NULL : strchr(rest, '/');
-        if (slash) {
-            size_t dl = (size_t)(slash - rest) + 1;
-            if (strlen(lastdir) != dl || strncmp(lastdir, rest, dl)) {
-                snprintf(lastdir, sizeof lastdir, "%.*s", (int)dl, rest);
-                printf(lng ? "%10s  %s%s\n" : "%.0s%s%s\n", "-", prefix, lastdir);
-                ndirs++;
-            }
-            continue;
-        }
-        if (lng && ents[e].hasval) {
-            char h[32], t[32], su[32];
-            human(h, sizeof h, rindex_get_le64(ents[e].val));
-            human(su, sizeof su, rindex_get_le64(ents[e].val + 8));
-            fmt_time(t, sizeof t, rindex_get_le64(ents[e].val + 16));
-            printf("%10s  %s  su=%-5s %s\n", h, t, su, key);
-        }
-        else
-            printf("%s\n", key);
-        nfiles++;
-    }
-    for (size_t e = 0; e < nents; e++)
-        free(ents[e].key);
-    free(ents);
-    fflush(stdout);
-    if (lng)
-        fprintf(stderr, "%ld file(s), %ld dir(s)\n", nfiles, ndirs);
+    if (r < 0)
+        die("reading the index", r);
+    if (c.lng)
+        fprintf(stderr, "%ld file(s), %ld dir(s)\n", c.nfiles, c.ndirs);
     return 0;
+}
+
+/* An entry's index value; during a split it may still be in the old fragment. */
+static int index_lookup(const char *name, unsigned char *out)
+{
+    char        dir[1024];
+    const char *base = rindex_split(name, dir, sizeof dir);
+    uint64_t    n    = 0;
+    int         r    = rindex_read_nfrags(io, dir, &n);
+    if (r < 0)
+        return r;
+    for (uint64_t m = n; m >= 1; m /= 2) {
+        char oid[RIDX_OIDLEN];
+        rindex_frag_oid(dir, rindex_frag_of(base, m), oid);
+        rados_omap_iter_t it;
+        int               rval    = 0;
+        const char       *keys[1] = {base};
+        rados_read_op_t   op      = rados_create_read_op();
+        rados_read_op_omap_get_vals_by_keys(op, keys, 1, &it, &rval);
+        r = rados_read_op_operate(op, io, oid, 0);
+        rados_release_read_op(op);
+        if (r == 0) {
+            char  *k, *v;
+            size_t vl;
+            int    found = rados_omap_get_next(it, &k, &v, &vl) == 0 && k && vl >= RIDX_VAL_LEN;
+            if (found)
+                memcpy(out, v, RIDX_VAL_LEN);
+            rados_omap_get_end(it);
+            if (found)
+                return 0;
+        }
+        if (m == 1)
+            break;
+    }
+    return -ENOENT;
 }
 
 /* -------------------------------------------------------------- stat */
@@ -307,28 +404,20 @@ static int cmd_stat(int argc, char **argv)
             printf("  not locked\n");
 
         /* index entry */
-        rados_omap_iter_t it;
-        int               rval = 0;
-        const char       *keys[1] = {name};
-        rados_read_op_t   op      = rados_create_read_op();
-        rados_read_op_omap_get_vals_by_keys(op, keys, 1, &it, &rval);
-        char ioid[RADOS_INDEX_OIDLEN];
-        rindex_oid(name, ioid);
-        r = rados_read_op_operate(op, io, ioid, 0);
-        rados_release_read_op(op);
-        char  *key = NULL, *val = NULL;
-        size_t vlen = 0;
-        if (r == 0 && rados_omap_get_next(it, &key, &val, &vlen) == 0 && key && vlen >= RADOS_INDEX_VAL_LEN) {
-            uint64_t isz = rindex_get_le64((unsigned char *)val);
+        unsigned char v[RIDX_VAL_LEN];
+        char          dir[1024];
+        rindex_split(name, dir, sizeof dir);
+        uint64_t nf = 0;
+        rindex_read_nfrags(io, dir, &nf);
+        if (index_lookup(name, v) == 0) {
+            uint64_t isz = rindex_get_le64(v + 1);
             char     t[32];
-            fmt_time(t, sizeof t, rindex_get_le64((unsigned char *)val + 16));
-            printf("  index: size %" PRIu64 ", modified %s%s\n", isz, t,
-                   isz == size ? "" : "  (STALE: run 'h5rados reindex')");
+            fmt_time(t, sizeof t, rindex_get_le64(v + 17));
+            printf("  index: size %" PRIu64 ", modified %s (directory in %" PRIu64 " fragment%s)%s\n", isz, t,
+                   nf, nf == 1 ? "" : "s", isz == size ? "" : "  STALE: run 'h5rados reindex'");
         }
         else
             printf("  index: no entry (run 'h5rados reindex')\n");
-        if (r == 0)
-            rados_omap_get_end(it);
     }
     return ret;
 }
@@ -552,31 +641,243 @@ static int cmd_rm(int argc, char **argv)
     return ret;
 }
 
-/* ----------------------------------------------------------- reindex */
+/* --------------------------------------------------- reindex, reshard */
+
+typedef struct {
+    long limit, dirs, splits;
+} rs_ctx_t;
+
+/* Split dir until no fragment is over the limit, then its subdirectories. */
+static int reshard_visit(const char *path, const unsigned char *val, void *_c);
+
+static int reshard_dir(const char *dir, rs_ctx_t *c)
+{
+    c->dirs++;
+    for (int rounds = 0; rounds < 20; rounds++) {
+        uint64_t n = 0;
+        int      r = rindex_read_nfrags(io, dir, &n);
+        if (r < 0 || n == 0)
+            return r;
+        int over = 0;
+        for (uint64_t k = 0; k < n && !over; k++) {
+            char oid[RIDX_OIDLEN];
+            rindex_frag_oid(dir, k, oid);
+            over = rindex_count_keys(io, oid, c->limit) > c->limit;
+        }
+        if (!over)
+            break;
+        if ((r = rindex_split_dir(io, dir)) < 0)
+            return r;
+        if (r == 0)
+            break; /* someone else is splitting it, or at the limit */
+        c->splits++;
+        fprintf(stderr, "split %s%s to %" PRIu64 " fragments\n", dir[0] ? dir : "(top)", dir[0] ? "/" : "", n * 2);
+    }
+    int r = walk_dir(dir, reshard_visit, c);
+    return r == -ENOENT ? 0 : r;
+}
+
+static int reshard_visit(const char *path, const unsigned char *val, void *_c)
+{
+    return val[0] == 'd' ? reshard_dir(path, _c) : 0;
+}
+
+static int cmd_reshard(int argc, char **argv)
+{
+    rs_ctx_t c = {rindex_split_limit(), 0, 0};
+    int      opt;
+    optind   = 1;
+    while ((opt = getopt(argc, argv, "t:")) != -1) {
+        if (opt == 't')
+            c.limit = atol(optarg);
+        else
+            return 2;
+    }
+    int r = reshard_dir("", &c);
+    if (r < 0)
+        die("resharding", r);
+    fprintf(stderr, "%ld directories checked, %ld split(s) (limit %ld keys a fragment)\n", c.dirs, c.splits,
+            c.limit);
+    return 0;
+}
+
+/* mkdir: make a directory with at least FRAGS index fragments up front, for a
+ * directory many writers will fill at once (like presizing an RGW bucket). */
+static int cmd_mkdir(int argc, char **argv)
+{
+    long frags = 1;
+    int  opt;
+    optind = 1;
+    while ((opt = getopt(argc, argv, "f:")) != -1) {
+        if (opt == 'f')
+            frags = atol(optarg);
+        else
+            return 2;
+    }
+    if (optind >= argc || frags < 1 || frags > RIDX_MAX_FRAGS || (frags & (frags - 1))) {
+        fprintf(stderr, "usage: h5rados mkdir [-f FRAGS (a power of two)] DIR...\n");
+        return 2;
+    }
+    for (; optind < argc; optind++) {
+        char dir[1024];
+        snprintf(dir, sizeof dir, "%s", norm(argv[optind]));
+        while (dir[0] && dir[strlen(dir) - 1] == '/')
+            dir[strlen(dir) - 1] = '\0';
+        if (!dir[0]) {
+            fprintf(stderr, "h5rados: mkdir needs a directory name\n");
+            return 2;
+        }
+        int r = rindex_ensure_dirs(io, dir);
+        if (r < 0)
+            die("adding the directory to its parent", r);
+        uint64_t n = 0;
+        if ((r = rindex_read_nfrags(io, dir, &n)) < 0)
+            die("reading the directory", r);
+        if (n == 0) { /* fragment 0, empty (unless a writer beat us to it) */
+            char          oid[RIDX_OIDLEN];
+            unsigned char nb[8];
+            rindex_frag_oid(dir, 0, oid);
+            rindex_le64(nb, 1);
+            rados_write_op_t op = rados_create_write_op();
+            rados_write_op_create(op, LIBRADOS_CREATE_EXCLUSIVE, NULL);
+            rados_write_op_setxattr(op, RIDX_NFRAGS, (const char *)nb, 8);
+            rados_write_op_setxattr(op, RIDX_PATH, dir, strlen(dir));
+            r = rados_write_op_operate(op, io, oid, NULL, 0);
+            rados_release_write_op(op);
+            if (r < 0 && r != -EEXIST)
+                die("creating the directory", r);
+            n = 1;
+        }
+        for (int tries = 0; (long)n < frags && tries < 100; tries++) {
+            if ((r = rindex_split_dir(io, dir)) < 0)
+                die("splitting the directory", r);
+            if (r == 0)
+                usleep(100000); /* someone else is splitting it */
+            if ((r = rindex_read_nfrags(io, dir, &n)) < 0)
+                die("reading the directory", r);
+        }
+        printf("%s/: %" PRIu64 " fragment%s\n", dir, n, n == 1 ? "" : "s");
+    }
+    return 0;
+}
+
+static int is_index_oid(const char *oid)
+{
+    return !strncmp(oid, RIDX_PREFIX, strlen(RIDX_PREFIX)) || !strncmp(oid, "h5rados.index", 13);
+}
+
+/* check: the index agrees with the files, and with its own layout */
+typedef struct {
+    long files, dirs, misplaced, dups, ghosts, stale, frags;
+} ck_ctx_t;
+
+static int check_dir(const char *dir, ck_ctx_t *c)
+{
+    uint64_t n = 0;
+    int      r = rindex_read_nfrags(io, dir, &n);
+    if (r < 0)
+        return r;
+    if (n == 0)
+        return 0;
+    c->frags += (long)n;
+    for (uint64_t k = 0; k < n; k++) {
+        frag_rd_t f;
+        memset(&f, 0, sizeof f);
+        rindex_frag_oid(dir, k, f.oid);
+        for (;;) {
+            if ((r = fr_fill(&f)) < 0)
+                return r;
+            if (f.pos >= f.n)
+                break;
+            const char          *key = f.keys[f.pos];
+            const unsigned char *v   = f.vals + (size_t)f.pos * RIDX_VAL_LEN;
+            f.pos++;
+            if (rindex_frag_of(key, n) != k) {
+                c->misplaced++;
+                fprintf(stderr, "misplaced: %s/%s in fragment %" PRIu64 " of %" PRIu64 "\n", dir, key, k, n);
+                continue;
+            }
+            char path[2048];
+            snprintf(path, sizeof path, "%s%s%s", dir, dir[0] ? "/" : "", key);
+            if (v[0] == 'd') {
+                c->dirs++;
+                if ((r = check_dir(path, c)) < 0)
+                    return r;
+                continue;
+            }
+            c->files++;
+            uint64_t size, su;
+            if (file_meta(path, &size, &su) < 0) {
+                c->ghosts++;
+                fprintf(stderr, "ghost (indexed, no file): %s\n", path);
+            }
+            else if (size != rindex_get_le64(v + 1)) {
+                c->stale++;
+                fprintf(stderr, "stale size: %s index %" PRIu64 " file %" PRIu64 "\n", path,
+                        rindex_get_le64(v + 1), size);
+            }
+        }
+        fr_free(&f);
+    }
+    return 0;
+}
+
+static int cmd_check(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    ck_ctx_t c;
+    memset(&c, 0, sizeof c);
+    int r = check_dir("", &c);
+    if (r < 0)
+        die("checking", r);
+    /* files in the pool: the truth */
+    rados_list_ctx_t lc;
+    const char      *entry, *key, *ns;
+    long             inpool = 0;
+    size_t           sfx    = strlen(STRIPE0_SFX);
+    if ((r = rados_nobjects_list_open(io, &lc)) < 0)
+        die("listing the pool", r);
+    while (rados_nobjects_list_next(lc, &entry, &key, &ns) == 0) {
+        size_t len = strlen(entry);
+        if (len > sfx && !strcmp(entry + len - sfx, STRIPE0_SFX) && !is_index_oid(entry))
+            inpool++;
+    }
+    rados_nobjects_list_close(lc);
+    /* duplicates: an entry in two fragments is misplaced in one of them */
+    c.dups = c.misplaced;
+    long missing = inpool - (c.files - c.ghosts);
+    printf("%ld files in the pool; index: %ld files, %ld dirs, %ld fragments; misplaced %ld, ghosts %ld, "
+           "stale %ld, unindexed %ld\n",
+           inpool, c.files, c.dirs, c.frags, c.misplaced, c.ghosts, c.stale, missing);
+    return c.misplaced || c.ghosts || c.stale || missing ? 1 : 0;
+}
+
 
 static int cmd_reindex(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
-    rados_list_ctx_t lc;
-    int              r = rados_nobjects_list_open(io, &lc);
-    if (r < 0)
-        die("listing the pool", r);
-    /* rebuild into a fresh index: drop the old one first (and the single
-     * pre-shard object, if one is left over) */
-    for (unsigned sh = 0; sh <= RADOS_INDEX_SHARDS; sh++) {
-        char oid[RADOS_INDEX_OIDLEN];
-        if (sh < RADOS_INDEX_SHARDS)
-            rindex_shard_oid(sh, oid);
-        else
-            snprintf(oid, sizeof oid, "h5rados.index");
-        r = rados_remove(io, oid);
-        if (r < 0 && r != -ENOENT)
-            die("removing the old index", r);
-    }
     const char *entry, *key, *ns;
-    long        nobj = 0, nfiles = 0, bad = 0;
+    rados_list_ctx_t lc;
+    long        nobj = 0, nfiles = 0, bad = 0, removed = 0;
     size_t      sfx  = strlen(STRIPE0_SFX);
+    int         r;
+
+    /* pass 1: drop the old index (and the pre-directory formats) */
+    if ((r = rados_nobjects_list_open(io, &lc)) < 0)
+        die("listing the pool", r);
+    while (rados_nobjects_list_next(lc, &entry, &key, &ns) == 0)
+        if (is_index_oid(entry)) {
+            if ((r = rados_remove(io, entry)) < 0 && r != -ENOENT)
+                die("removing the old index", r);
+            removed++;
+        }
+    rados_nobjects_list_close(lc);
+
+    /* pass 2: one entry per file, from stripe 0 (the truth) */
+    if ((r = rados_nobjects_list_open(io, &lc)) < 0)
+        die("listing the pool", r);
     while (rados_nobjects_list_next(lc, &entry, &key, &ns) == 0) {
         nobj++;
         size_t len = strlen(entry);
@@ -597,9 +898,16 @@ static int cmd_reindex(int argc, char **argv)
         nfiles++;
     }
     rados_nobjects_list_close(lc);
-    fprintf(stderr, "scanned %ld objects: %ld file(s) indexed%s", nobj, nfiles, bad ? ", " : "\n");
+    fprintf(stderr, "removed %ld old index object(s); scanned %ld objects: %ld file(s) indexed\n", removed, nobj,
+            nfiles);
     if (bad)
         fprintf(stderr, "%ld stripe-0 object(s) without h5.size skipped\n", bad);
+    /* big directories went in as one fragment: split them now */
+    rs_ctx_t c = {rindex_split_limit(), 0, 0};
+    if ((r = reshard_dir("", &c)) < 0)
+        die("resharding", r);
+    if (c.splits)
+        fprintf(stderr, "%ld split(s)\n", c.splits);
     return 0;
 }
 
@@ -614,7 +922,10 @@ static void usage(void)
             "  get NAME LOCALFILE      copy out to a local file\n"
             "  put [-f] [-s SU] LOCALFILE NAME   copy a local file in\n"
             "  rm [-f] NAME...         remove (a locked file only with -f)\n"
-            "  reindex                 rebuild the index from a scan\n");
+            "  reindex                 rebuild the index from a scan\n"
+            "  reshard [-t KEYS]       split directories with fragments over KEYS entries\n"
+            "  check                   verify the index against the files and its layout\n"
+            "  mkdir [-f FRAGS] DIR    make DIR with FRAGS index fragments, for many writers\n");
     exit(2);
 }
 
@@ -665,6 +976,12 @@ int main(int argc, char **argv)
         ret = cmd_rm(cargc, cargv);
     else if (!strcmp(c, "reindex"))
         ret = cmd_reindex(cargc, cargv);
+    else if (!strcmp(c, "reshard"))
+        ret = cmd_reshard(cargc, cargv);
+    else if (!strcmp(c, "mkdir"))
+        ret = cmd_mkdir(cargc, cargv);
+    else if (!strcmp(c, "check"))
+        ret = cmd_check(cargc, cargv);
     else
         usage();
     if (ret == 2)

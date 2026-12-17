@@ -7,6 +7,9 @@
  *
  *   mpirun -n R storm PREFIX K
  * Driver config from HDF5_DRIVER_CONFIG (e.g. "pool=h5,index=0").
+ * STORM_FLAT=1: every rank in one directory (PREFIX/); STORM_DEL=1: after
+ * each odd-numbered file, delete the one before it (H5Fdelete), so half the
+ * files remain and deletes race with index splits.
  */
 #include <hdf5.h>
 #include <mpi.h>
@@ -34,9 +37,18 @@ int main(int argc, char **argv)
 
     MPI_Barrier(MPI_COMM_WORLD);
     double t0 = MPI_Wtime();
+    int flat = getenv("STORM_FLAT") && atoi(getenv("STORM_FLAT"));
+    int del  = getenv("STORM_DEL") && atoi(getenv("STORM_DEL"));
     for (int i = 0; i < k; i++) {
-        char name[512];
-        snprintf(name, sizeof name, "%s/r%04d/f%05d.h5", argv[1], rank, i);
+        char name[512], prev[512];
+        if (flat) {
+            snprintf(name, sizeof name, "%s/r%04d_f%05d.h5", argv[1], rank, i);
+            snprintf(prev, sizeof prev, "%s/r%04d_f%05d.h5", argv[1], rank, i - 1);
+        }
+        else {
+            snprintf(name, sizeof name, "%s/r%04d/f%05d.h5", argv[1], rank, i);
+            snprintf(prev, sizeof prev, "%s/r%04d/f%05d.h5", argv[1], rank, i - 1);
+        }
         hid_t f = H5Fcreate(name, H5F_ACC_TRUNC, H5P_DEFAULT, fa);
         if (f < 0)
             MPI_Abort(MPI_COMM_WORLD, 1);
@@ -44,6 +56,8 @@ int main(int argc, char **argv)
         H5Dwrite(d, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, v);
         H5Dclose(d);
         H5Fclose(f);
+        if (del && i % 2 == 1 && H5Fdelete(prev, fa) < 0)
+            MPI_Abort(MPI_COMM_WORLD, 1);
     }
     double t = MPI_Wtime() - t0, tmax;
     MPI_Reduce(&t, &tmax, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);

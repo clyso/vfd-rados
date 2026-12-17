@@ -363,6 +363,7 @@ typedef struct H5FD_rados_t {
     int               detached; /* flushed and cut off by the exit handler */
     char              cookie[64];
     int               idx_pending; /* an index update in flight */
+    uint64_t          idx_size, idx_mtime; /* what it records, for a retry */
     rados_completion_t idx_c;
     rados_write_op_t   idx_op;
     int               par;  /* parallel mode: shared file across comm */
@@ -410,6 +411,21 @@ static int read_u64_xattr(rados_ioctx_t io, const char *oid, const char *key, ui
 /* The index is a convenience: report a failure, never fail the I/O. Its
  * updates are asynchronous and overlap the file's own operations; the last
  * one is waited for at close. */
+static void index_check_split(H5FD_rados_t *f)
+{
+    static unsigned long n;
+    static long          sample = -1;
+    if (sample < 0) {
+        const char *e = getenv("H5RADOS_SPLIT_SAMPLE"); /* for tests */
+        sample        = e && atol(e) > 0 ? atol(e) : RIDX_SAMPLE;
+    }
+    if (++n % (unsigned long)sample == 0) {
+        int r = rindex_maybe_split(f->io, f->name, rindex_split_limit());
+        if (r < 0 && debug_level())
+            fprintf(stderr, "h5fd-rados: splitting the index directory of %s: %s\n", f->name, strerror(-r));
+    }
+}
+
 static void index_wait(H5FD_rados_t *f)
 {
     if (!f->idx_pending)
@@ -419,8 +435,12 @@ static void index_wait(H5FD_rados_t *f)
     rados_aio_release(f->idx_c);
     rados_release_write_op(f->idx_op);
     f->idx_pending = 0;
+    if (r == -ECANCELED || r == -ENOENT || r == -ENODATA) /* the directory was split meanwhile */
+        r = rindex_put(f->io, f->name, f->idx_size, f->su, f->idx_mtime);
     if (r < 0 && debug_level())
-        fprintf(stderr, "h5fd-rados: updating %s for %s: %s\n", "h5rados index", f->name, strerror(-r));
+        fprintf(stderr, "h5fd-rados: updating the index for %s: %s\n", f->name, strerror(-r));
+    if (r == 0)
+        index_check_split(f);
 }
 
 static void index_update(H5FD_rados_t *f)
@@ -428,11 +448,19 @@ static void index_update(H5FD_rados_t *f)
     if (!f->fa.index || f->rank != 0)
         return;
     index_wait(f); /* updates of one file stay in order */
-    int r = rindex_put_aio(f->io, f->name, f->eof, f->su, rindex_now_ms(), &f->idx_op, &f->idx_c);
-    if (r == 0)
+    f->idx_size  = f->eof;
+    f->idx_mtime = rindex_now_ms();
+    int r = rindex_put_aio(f->io, f->name, f->idx_size, f->su, f->idx_mtime, &f->idx_op, &f->idx_c);
+    if (r == 0) {
         f->idx_pending = 1;
-    else if (debug_level())
-        fprintf(stderr, "h5fd-rados: updating %s for %s: %s\n", "h5rados index", f->name, strerror(-r));
+        return;
+    }
+    if (r == 1) /* no cached fragment count for this directory yet */
+        r = rindex_put(f->io, f->name, f->idx_size, f->su, f->idx_mtime);
+    if (r < 0 && debug_level())
+        fprintf(stderr, "h5fd-rados: updating the index for %s: %s\n", f->name, strerror(-r));
+    if (r == 0)
+        index_check_split(f);
 }
 
 static int persist_size(H5FD_rados_t *f)
