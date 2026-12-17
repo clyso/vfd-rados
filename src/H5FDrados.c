@@ -16,6 +16,16 @@
  *   HDF5_PLUGIN_PATH=<dir of libh5fd_rados.so> HDF5_DRIVER=rados \
  *   HDF5_DRIVER_CONFIG="pool=hdf5" h5dump myfile.h5
  * or link it and call H5Pset_fapl_rados().
+ *
+ * Parallel HDF5 (builds with H5_HAVE_PARALLEL): with mpi=1 in the config (or
+ * H5Pset_fapl_rados_mpi()), all ranks open one shared file collectively.
+ * Rank 0 creates, truncates, locks and records the size; every rank reads and
+ * writes the stripes directly (RADOS applies each op to an object atomically,
+ * so ranks writing different ranges of one stripe cannot lose each other's
+ * bytes). Metadata writes are synchronous, so that what one rank wrote is
+ * there when another reads it after HDF5's barriers; raw data keeps
+ * write-behind and is drained at flush, truncate and close, as MPI-IO
+ * applications already expect (H5Fflush plus a barrier).
  */
 #include "H5FDrados.h"
 
@@ -36,6 +46,7 @@
 #define DEFAULT_STRIPE_UNIT ((uint64_t)4 << 20)
 #define MAX_STRIPE_UNIT     ((uint64_t)64 << 20)
 #define MAX_INFLIGHT        64
+#define WB_SMALL            ((size_t)64 << 10) /* vector/selection writes up to this go write-behind */
 #define XATTR_SIZE          "h5.size"
 #define XATTR_SU            "h5.su"
 #define LOCK_NAME           "hdf5"
@@ -190,6 +201,8 @@ static void set_key(H5FD_rados_fapl_t *fa, const char *k, const char *v)
         fa->writeback = !(strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 || strcasecmp(v, "off") == 0);
     else if (!strcmp(k, "locking"))
         fa->locking = !(strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 || strcasecmp(v, "off") == 0);
+    else if (!strcmp(k, "mpi"))
+        fa->mpi = !(strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 || strcasecmp(v, "off") == 0);
     else if (debug_level())
         fprintf(stderr, "h5fd-rados: ignoring unknown config key '%s'\n", k);
 }
@@ -201,6 +214,7 @@ static void apply_config_str(H5FD_rados_fapl_t *fa, const char *str)
     memset(&parsed, 0, sizeof parsed);
     parsed.locking   = -1;
     parsed.writeback = -1;
+    parsed.mpi       = -1;
 
     char *dup = strdup(str), *save = NULL;
     for (char *tok = strtok_r(dup, ";,", &save); tok; tok = strtok_r(NULL, ";,", &save)) {
@@ -221,6 +235,7 @@ static void apply_config_str(H5FD_rados_fapl_t *fa, const char *str)
     if (!fa->stripe_unit) fa->stripe_unit = parsed.stripe_unit;
     if (fa->locking < 0)  fa->locking = parsed.locking;
     if (fa->writeback < 0) fa->writeback = parsed.writeback;
+    if (fa->mpi < 0)       fa->mpi = parsed.mpi;
 }
 
 static void apply_env(H5FD_rados_fapl_t *fa)
@@ -238,6 +253,8 @@ static void apply_env(H5FD_rados_fapl_t *fa)
         fa->writeback = !(strcasecmp(e, "FALSE") == 0 || strcmp(e, "0") == 0);
     if (!fa->stripe_unit && (e = getenv("H5FD_RADOS_STRIPE_UNIT")))
         fa->stripe_unit = parse_size(e);
+    if (fa->mpi < 0 && (e = getenv("H5FD_RADOS_MPI")))
+        fa->mpi = !(strcasecmp(e, "FALSE") == 0 || strcmp(e, "0") == 0);
     if (fa->locking < 0 && (e = getenv("HDF5_USE_FILE_LOCKING")))
         fa->locking = !(strcasecmp(e, "FALSE") == 0 || strcmp(e, "0") == 0);
 }
@@ -250,6 +267,7 @@ static int resolve_fapl(hid_t fapl_id, H5FD_rados_fapl_t *out)
     memset(out, 0, sizeof *out);
     out->locking   = -1;
     out->writeback = -1;
+    out->mpi       = -1;
     if (fapl_id != H5P_DEFAULT && fapl_id != H5I_INVALID_HID)
         H5E_BEGIN_TRY /* no driver info when set by name with a config string */
         {
@@ -284,6 +302,16 @@ static int resolve_fapl(hid_t fapl_id, H5FD_rados_fapl_t *out)
         out->locking = 1;
     if (out->writeback < 0)
         out->writeback = 1;
+#ifdef H5_HAVE_PARALLEL
+    if (out->mpi < 0)
+        out->mpi = out->has_comm;
+#else
+    if (out->mpi > 0) {
+        ERR(H5E_BADVALUE, "mpi=1 needs the driver built against a parallel HDF5");
+        return -1;
+    }
+    out->mpi = 0;
+#endif
     return 0;
 }
 
@@ -326,6 +354,13 @@ typedef struct H5FD_rados_t {
     struct batch_s   *wb; /* write-behind: single writes in flight */
     int               detached; /* flushed and cut off by the exit handler */
     char              cookie[64];
+    int               par;  /* parallel mode: shared file across comm */
+    int               rank; /* 0 when not parallel */
+    int               nranks;
+#ifdef H5_HAVE_PARALLEL
+    MPI_Comm          comm;  /* ours, for the driver's collectives */
+    MPI_Comm          hcomm; /* HDF5's, handed out through ctl */
+#endif
     /* statistics, printed with H5FD_RADOS_DEBUG=1 */
     uint64_t nread_ops, nwrite_ops, nread_bytes, nwrite_bytes, ncalls_read, ncalls_write;
     uint64_t nvector_calls, nselection_calls;
@@ -365,7 +400,7 @@ static int persist_size(H5FD_rados_t *f)
 {
     unsigned char buf[8];
     int           r;
-    if (f->eof == f->stored_size)
+    if (f->rank != 0 || f->eof == f->stored_size)
         return 0;
     put_le64(buf, f->eof);
     if ((r = rados_setxattr(f->io, f->oid0, XATTR_SIZE, (const char *)buf, sizeof buf)) < 0) {
@@ -472,12 +507,14 @@ static int batch_add(batch_t *b, int is_read, haddr_t addr, size_t size, char *b
 
     if (is_read) {
         f->ncalls_read++;
-        /* Past EOF reads as zeros without asking the cluster. */
-        if (addr >= f->eof) {
+        /* Past EOF reads as zeros without asking the cluster. In parallel mode
+         * another rank may have written past what this rank knows as EOF:
+         * ask (an unwritten stripe still reads as zeros). */
+        if (!f->par && addr >= f->eof) {
             memset(buf, 0, size);
             return 0;
         }
-        if (addr + size > f->eof) {
+        if (!f->par && addr + size > f->eof) {
             size_t valid = (size_t)(f->eof - addr);
             memset(buf + valid, 0, size - valid);
             size = valid;
@@ -527,6 +564,27 @@ static int batch_add(batch_t *b, int is_read, haddr_t addr, size_t size, char *b
     return added;
 }
 
+/* Queue a private copy of [src, src+size) for addr on write-behind; the copy
+ * is freed when the last of its stripe extents completes. RADOS applies one
+ * client's ops on an object in order, so a later write to the same range
+ * cannot be overtaken; reads drain write-behind first. */
+static void wb_add_copy(H5FD_rados_t *f, haddr_t addr, const void *src, size_t size)
+{
+    char *copy = malloc(size ? size : 1);
+    memcpy(copy, src, size);
+    if (batch_add(f->wb, 0, addr, size, copy) > 0)
+        f->wb->slots[f->wb->n - 1].owned = copy;
+    else
+        free(copy);
+}
+
+/* Small raw data (and, outside parallel mode, any small write) may go
+ * write-behind; parallel-mode metadata never does. */
+static int wb_ok(const H5FD_rados_t *f, H5FD_mem_t type, size_t size)
+{
+    return f->wb && size <= WB_SMALL && (!f->par || type == H5FD_MEM_DRAW);
+}
+
 /* Wait for every write-behind write; report (and clear) a failure. */
 static int wb_drain(H5FD_rados_t *f)
 {
@@ -537,6 +595,41 @@ static int wb_drain(H5FD_rados_t *f)
     f->wb->err  = 0;
     return err < 0 ? -1 : 0;
 }
+
+/* ------------------------------------------------------------- parallel */
+
+#ifdef H5_HAVE_PARALLEL
+/* Every rank learns rank 0's result; returns it. */
+static int par_bcast_int(H5FD_rados_t *f, int v)
+{
+    if (f->par)
+        MPI_Bcast(&v, 1, MPI_INT, 0, f->comm);
+    return v;
+}
+/* The file's size is the largest any rank has written to. */
+static void par_agree_eof(H5FD_rados_t *f)
+{
+    if (f->par) {
+        uint64_t mine = f->eof, all = 0;
+        MPI_Allreduce(&mine, &all, 1, MPI_UINT64_T, MPI_MAX, f->comm);
+        f->eof = all;
+    }
+}
+/* A failure anywhere is a failure everywhere. */
+static int par_all_ok(H5FD_rados_t *f, int ok)
+{
+    if (f->par) {
+        int all = 0;
+        MPI_Allreduce(&ok, &all, 1, MPI_INT, MPI_LAND, f->comm);
+        return all;
+    }
+    return ok;
+}
+#else
+static int  par_bcast_int(H5FD_rados_t *f, int v) { (void)f; return v; }
+static void par_agree_eof(H5FD_rados_t *f) { (void)f; }
+static int  par_all_ok(H5FD_rados_t *f, int ok) { (void)f; return ok; }
+#endif
 
 /* ------------------------------------------------------------- callbacks */
 
@@ -585,11 +678,67 @@ static int open_ioctx(const H5FD_rados_fapl_t *fa, rados_ioctx_t *io)
     return 0;
 }
 
+/* Find, create or truncate the file's stripe 0 (rank 0 only in parallel mode).
+ * Returns 0 with the file's size, or -1. */
+static int open_meta(H5FD_rados_t *f, unsigned flags, uint64_t *sizep)
+{
+    uint64_t size = 0, su = 0;
+    int      r, exists;
+
+    r = read_u64_xattr(f->io, f->oid0, XATTR_SIZE, &size);
+    if (r == 0)
+        exists = 1;
+    else if (r == -ENOENT)
+        exists = 0;
+    else if (r == -ENODATA && (flags & H5F_ACC_TRUNC))
+        exists = 0; /* a stray object of the same name: overwrite it */
+    else {
+        ERR(H5E_CANTOPENFILE, "%s/%s: %s", f->fa.pool, f->oid0,
+            r == -ENODATA ? "object exists but is not an h5fd-rados file" : strerror(-r));
+        return -1;
+    }
+    if (exists && read_u64_xattr(f->io, f->oid0, XATTR_SU, &su) == 0 && su > 0)
+        f->su = su; /* an existing file keeps the stripe unit it was made with */
+
+    if (exists && (flags & H5F_ACC_EXCL)) {
+        ERR(H5E_FILEEXISTS, "%s/%s exists", f->fa.pool, f->name);
+        return -1;
+    }
+    if (!exists && !(flags & H5F_ACC_CREAT)) {
+        ERR(H5E_CANTOPENFILE, "%s/%s: no such file", f->fa.pool, f->name);
+        return -1;
+    }
+    if (exists && (flags & H5F_ACC_TRUNC)) {
+        if (remove_stripes(f, 1, nstripes(f, size)) < 0)
+            return -1;
+        exists = 0;
+        f->su  = f->fa.stripe_unit;
+    }
+    if (!exists) {
+        unsigned char    sz[8], sb[8];
+        rados_write_op_t op = rados_create_write_op();
+        put_le64(sz, 0);
+        put_le64(sb, f->su);
+        rados_write_op_create(op, LIBRADOS_CREATE_IDEMPOTENT, NULL);
+        rados_write_op_truncate(op, 0);
+        rados_write_op_setxattr(op, XATTR_SIZE, (const char *)sz, 8);
+        rados_write_op_setxattr(op, XATTR_SU, (const char *)sb, 8);
+        r = rados_write_op_operate(op, f->io, f->oid0, NULL, 0);
+        rados_release_write_op(op);
+        if (r < 0) {
+            ERR(H5E_CANTCREATE, "creating %s/%s: %s", f->fa.pool, f->oid0, strerror(-r));
+            return -1;
+        }
+        size = 0;
+    }
+    *sizep = size;
+    return 0;
+}
+
 static H5FD_t *H5FD__rados_open(const char *name, unsigned flags, hid_t fapl_id, haddr_t maxaddr)
 {
-    H5FD_rados_t *f = NULL;
-    uint64_t      size = 0, su = 0;
-    int           r, exists;
+    H5FD_rados_t *f    = NULL;
+    uint64_t      size = 0;
 
     if (!name || !*name) {
         ERR(H5E_BADVALUE, "empty file name");
@@ -618,51 +767,37 @@ static H5FD_t *H5FD__rados_open(const char *name, unsigned flags, hid_t fapl_id,
     f->su      = f->fa.stripe_unit;
     stripe_oid(f, 0, f->oid0);
 
-    r = read_u64_xattr(f->io, f->oid0, XATTR_SIZE, &size);
-    if (r == 0)
-        exists = 1;
-    else if (r == -ENOENT)
-        exists = 0;
-    else if (r == -ENODATA && (flags & H5F_ACC_TRUNC))
-        exists = 0; /* a stray object of the same name: overwrite it */
-    else {
-        ERR(H5E_CANTOPENFILE, "%s/%s: %s", f->fa.pool, f->oid0,
-            r == -ENODATA ? "object exists but is not an h5fd-rados file" : strerror(-r));
-        goto fail;
-    }
-    if (exists && read_u64_xattr(f->io, f->oid0, XATTR_SU, &su) == 0 && su > 0)
-        f->su = su; /* an existing file keeps the stripe unit it was made with */
-
-    if (exists && (flags & H5F_ACC_EXCL)) {
-        ERR(H5E_FILEEXISTS, "%s/%s exists", f->fa.pool, f->name);
-        goto fail;
-    }
-    if (!exists && !(flags & H5F_ACC_CREAT)) {
-        ERR(H5E_CANTOPENFILE, "%s/%s: no such file", f->fa.pool, f->name);
-        goto fail;
-    }
-    if (exists && (flags & H5F_ACC_TRUNC)) {
-        if (remove_stripes(f, 1, nstripes(f, size)) < 0)
-            goto fail;
-        exists = 0;
-        f->su  = f->fa.stripe_unit;
-    }
-    if (!exists) {
-        unsigned char    sz[8], sb[8];
-        rados_write_op_t op = rados_create_write_op();
-        put_le64(sz, 0);
-        put_le64(sb, f->su);
-        rados_write_op_create(op, LIBRADOS_CREATE_IDEMPOTENT, NULL);
-        rados_write_op_truncate(op, 0);
-        rados_write_op_setxattr(op, XATTR_SIZE, (const char *)sz, 8);
-        rados_write_op_setxattr(op, XATTR_SU, (const char *)sb, 8);
-        r = rados_write_op_operate(op, f->io, f->oid0, NULL, 0);
-        rados_release_write_op(op);
-        if (r < 0) {
-            ERR(H5E_CANTCREATE, "creating %s/%s: %s", f->fa.pool, f->oid0, strerror(-r));
+#ifdef H5_HAVE_PARALLEL
+    if (f->fa.mpi) {
+        int inited = 0;
+        MPI_Initialized(&inited);
+        if (!inited) {
+            ERR(H5E_CANTOPENFILE, "mpi=1 but MPI is not initialized");
             goto fail;
         }
-        size = 0;
+        MPI_Comm base = f->fa.has_comm ? f->fa.comm : MPI_COMM_WORLD;
+        MPI_Comm_dup(base, &f->comm);
+        MPI_Comm_dup(base, &f->hcomm);
+        MPI_Comm_rank(f->comm, &f->rank);
+        MPI_Comm_size(f->comm, &f->nranks);
+        f->par = 1;
+    }
+#endif
+    {
+        int ok = f->rank == 0 ? open_meta(f, flags, &size) == 0 : 1;
+        if (!par_bcast_int(f, ok)) {
+            if (f->rank != 0)
+                ERR(H5E_CANTOPENFILE, "rank 0 could not open %s/%s", f->fa.pool, f->name);
+            goto fail;
+        }
+#ifdef H5_HAVE_PARALLEL
+        if (f->par) {
+            uint64_t v[2] = {size, f->su};
+            MPI_Bcast(v, 2, MPI_UINT64_T, 0, f->comm);
+            size  = v[0];
+            f->su = v[1];
+        }
+#endif
     }
     f->eof = f->stored_size = size;
     f->eoa                  = 0;
@@ -676,12 +811,18 @@ static H5FD_t *H5FD__rados_open(const char *name, unsigned flags, hid_t fapl_id,
     pthread_mutex_unlock(&conns_lock);
 
     if (debug_level())
-        fprintf(stderr, "h5fd-rados: open %s/%s size=%" PRIu64 " su=%" PRIu64 " %s\n", f->fa.pool,
-                f->name, size, f->su, f->rdwr ? "rw" : "ro");
+        fprintf(stderr, "h5fd-rados: open %s/%s size=%" PRIu64 " su=%" PRIu64 " %s%s\n", f->fa.pool,
+                f->name, size, f->su, f->rdwr ? "rw" : "ro", f->par ? " parallel" : "");
     return (H5FD_t *)f;
 
 fail:
     if (f) {
+#ifdef H5_HAVE_PARALLEL
+        if (f->par) {
+            MPI_Comm_free(&f->comm);
+            MPI_Comm_free(&f->hcomm);
+        }
+#endif
         if (f->io)
             rados_ioctx_destroy(f->io);
         free(f->name);
@@ -753,8 +894,21 @@ static herr_t H5FD__rados_close(H5FD_t *_file)
         return 0;
     }
 
+    if (f->par) {
+        /* everyone's writes are in before rank 0 records the size and unlocks */
+        int ok = wb_drain(f) == 0;
+        par_agree_eof(f);
+        if (!par_all_ok(f, ok))
+            ret = -1;
+    }
     if (file_release(f) < 0)
         ret = -1;
+#ifdef H5_HAVE_PARALLEL
+    if (f->par) {
+        MPI_Comm_free(&f->comm);
+        MPI_Comm_free(&f->hcomm);
+    }
+#endif
     if (debug_level())
         fprintf(stderr,
                 "h5fd-rados: close %s size=%" PRIu64 " reads: %" PRIu64 " calls %" PRIu64 " ops %" PRIu64
@@ -783,8 +937,15 @@ static int H5FD__rados_cmp(const H5FD_t *_f1, const H5FD_t *_f2)
 
 static herr_t H5FD__rados_query(const H5FD_t *_f, unsigned long *flags)
 {
-    (void)_f;
-    if (flags)
+    const H5FD_rados_t *f = (const H5FD_rados_t *)_f;
+    if (!flags)
+        return 0;
+    if (f && f->par)
+        /* as MPI-IO: no metadata accumulator or sieve buffer, whose cached
+         * bytes would go stale when another rank writes */
+        *flags = H5FD_FEAT_AGGREGATE_METADATA | H5FD_FEAT_AGGREGATE_SMALLDATA | H5FD_FEAT_HAS_MPI |
+                 H5FD_FEAT_DEFAULT_VFD_COMPATIBLE;
+    else
         *flags = H5FD_FEAT_AGGREGATE_METADATA | H5FD_FEAT_ACCUMULATE_METADATA | H5FD_FEAT_DATA_SIEVE |
                  H5FD_FEAT_AGGREGATE_SMALLDATA | H5FD_FEAT_DEFAULT_VFD_COMPATIBLE;
     return 0;
@@ -839,7 +1000,6 @@ static herr_t H5FD__rados_write(H5FD_t *_file, H5FD_mem_t type, hid_t dxpl, hadd
 {
     H5FD_rados_t *f = (H5FD_rados_t *)_file;
     batch_t       b;
-    (void)type;
     (void)dxpl;
     if (!f->rdwr) {
         ERR(H5E_WRITEERROR, "%s is open read-only", f->name);
@@ -849,16 +1009,12 @@ static herr_t H5FD__rados_write(H5FD_t *_file, H5FD_mem_t type, hid_t dxpl, hadd
         ERR(H5E_OVERFLOW, "write at %" PRIu64 "+%zu out of range", (uint64_t)addr, size);
         return -1;
     }
-    if (f->wb) {
+    /* parallel mode: metadata goes out synchronously (see top of file) */
+    if (f->wb && !(f->par && type != H5FD_MEM_DRAW)) {
         /* write-behind: HDF5 may reuse buf once we return, so copy it */
         if (f->wb->err && wb_drain(f) < 0)
             return -1;
-        char *copy = malloc(size ? size : 1);
-        memcpy(copy, buf, size);
-        if (batch_add(f->wb, 0, addr, size, copy) > 0)
-            f->wb->slots[f->wb->n - 1].owned = copy;
-        else
-            free(copy);
+        wb_add_copy(f, addr, buf, size);
         if (f->wb->err)
             return wb_drain(f);
     }
@@ -878,21 +1034,27 @@ static herr_t H5FD__rados_write(H5FD_t *_file, H5FD_mem_t type, hid_t dxpl, hadd
 static herr_t rados_vector(H5FD_rados_t *f, int is_read, uint32_t count, H5FD_mem_t types[],
                            haddr_t addrs[], size_t sizes[], void *bufs[])
 {
-    batch_t b;
-    size_t  size = 0;
-    haddr_t end  = 0;
-    int     sizes_done = 0;
-    (void)types;
+    batch_t    b;
+    size_t     size = 0;
+    haddr_t    end  = 0;
+    int        sizes_done = 0, types_done = 0;
+    H5FD_mem_t type = H5FD_MEM_DEFAULT;
 
     if (!is_read && !f->rdwr) {
         ERR(H5E_WRITEERROR, "%s is open read-only", f->name);
         return -1;
     }
     f->nvector_calls++;
-    if (wb_drain(f) < 0)
+    if (is_read ? wb_drain(f) < 0 : (f->wb && f->wb->err && wb_drain(f) < 0))
         return -1;
     batch_init(&b, f);
     for (uint32_t i = 0; i < count && !b.err; i++) {
+        if (!types_done) {
+            if (i > 0 && types[i] == H5FD_MEM_NOLIST)
+                types_done = 1;
+            else
+                type = types[i];
+        }
         /* HDF5 convention: a zero size means "the previous one for all the
          * rest", and the array may end there: never read on. */
         if (!sizes_done) {
@@ -901,7 +1063,10 @@ static herr_t rados_vector(H5FD_rados_t *f, int is_read, uint32_t count, H5FD_me
             else
                 size = sizes[i];
         }
-        batch_add(&b, is_read, addrs[i], size, bufs[i]);
+        if (!is_read && wb_ok(f, type, size))
+            wb_add_copy(f, addrs[i], bufs[i], size);
+        else
+            batch_add(&b, is_read, addrs[i], size, bufs[i]);
         if (addrs[i] + size > end)
             end = addrs[i] + size;
     }
@@ -990,7 +1155,7 @@ typedef struct {
     size_t nm;
 } stage_t;
 
-static herr_t rados_selection(H5FD_rados_t *f, int is_read, size_t count, hid_t mem_spaces[],
+static herr_t rados_selection(H5FD_rados_t *f, int is_read, H5FD_mem_t type, size_t count, hid_t mem_spaces[],
                               hid_t file_spaces[], haddr_t offsets[], size_t element_sizes[], void *bufs[])
 {
     batch_t  b;
@@ -1007,7 +1172,7 @@ static herr_t rados_selection(H5FD_rados_t *f, int is_read, size_t count, hid_t 
         return -1;
     }
     f->nselection_calls++;
-    if (wb_drain(f) < 0) {
+    if (is_read ? wb_drain(f) < 0 : (f->wb && f->wb->err && wb_drain(f) < 0)) {
         free(st);
         return -1;
     }
@@ -1048,6 +1213,29 @@ static herr_t rados_selection(H5FD_rados_t *f, int is_read, size_t count, hid_t 
             break;
         }
         st[i].buf = buf;
+        if (!is_read && wb_ok(f, type, total)) {
+            /* small: gather into one copy, queue it, done with this element */
+            char  *copy = malloc(total ? total : 1);
+            size_t pos  = 0;
+            for (size_t k = 0; k < st[i].nm; k++) {
+                memcpy(copy + pos, (char *)buf + st[i].mseq[k].off, st[i].mseq[k].len);
+                pos += st[i].mseq[k].len;
+            }
+            int added = 0;
+            pos       = 0;
+            for (size_t k = 0; k < nf; k++) {
+                added += batch_add(f->wb, 0, offsets[i] + fs[k].off, fs[k].len, copy + pos);
+                pos += fs[k].len;
+                if (offsets[i] + fs[k].off + fs[k].len > end)
+                    end = offsets[i] + fs[k].off + fs[k].len;
+            }
+            if (added > 0)
+                f->wb->slots[f->wb->n - 1].owned = copy;
+            else
+                free(copy);
+            free(fs);
+            continue;
+        }
         char *dst;
         if (st[i].nm == 1)
             dst = (char *)buf + st[i].mseq[0].off; /* contiguous: no staging */
@@ -1094,9 +1282,8 @@ static herr_t H5FD__rados_read_selection(H5FD_t *_file, H5FD_mem_t type, hid_t d
                                          hid_t mem_spaces[], hid_t file_spaces[], haddr_t offsets[],
                                          size_t element_sizes[], void *bufs[])
 {
-    (void)type;
     (void)dxpl;
-    return rados_selection((H5FD_rados_t *)_file, 1, count, mem_spaces, file_spaces, offsets, element_sizes,
+    return rados_selection((H5FD_rados_t *)_file, 1, type, count, mem_spaces, file_spaces, offsets, element_sizes,
                            bufs);
 }
 
@@ -1104,9 +1291,8 @@ static herr_t H5FD__rados_write_selection(H5FD_t *_file, H5FD_mem_t type, hid_t 
                                           hid_t mem_spaces[], hid_t file_spaces[], haddr_t offsets[],
                                           size_t element_sizes[], const void *bufs[])
 {
-    (void)type;
     (void)dxpl;
-    return rados_selection((H5FD_rados_t *)_file, 0, count, mem_spaces, file_spaces, offsets, element_sizes,
+    return rados_selection((H5FD_rados_t *)_file, 0, type, count, mem_spaces, file_spaces, offsets, element_sizes,
                            (void **)bufs);
 }
 
@@ -1117,7 +1303,12 @@ static herr_t H5FD__rados_flush(H5FD_t *_file, hid_t dxpl, hbool_t closing)
     H5FD_rados_t *f = (H5FD_rados_t *)_file;
     (void)dxpl;
     (void)closing;
-    if (wb_drain(f) < 0)
+    int ok = wb_drain(f) == 0;
+    if (f->par) { /* collective in parallel HDF5 */
+        par_agree_eof(f);
+        ok = par_all_ok(f, ok);
+    }
+    if (!ok)
         return -1;
     return f->rdwr ? persist_size(f) : 0;
 }
@@ -1128,10 +1319,30 @@ static herr_t H5FD__rados_truncate(H5FD_t *_file, hid_t dxpl, hbool_t closing)
     (void)dxpl;
     (void)closing;
 
-    if (wb_drain(f) < 0)
+    int ok = wb_drain(f) == 0;
+    if (f->par) { /* collective: every rank's writes are in after this */
+        par_agree_eof(f);
+        ok = par_all_ok(f, ok);
+    }
+    if (!ok)
         return -1;
     if (!f->rdwr || f->eoa == f->eof)
         return 0;
+    if (f->par) {
+        /* rank 0 trims and records; the others take its word for it */
+        int r0 = 0;
+        if (f->rank == 0) {
+            f->par = 0; /* run the serial path below on rank 0 only */
+            f->rank = 0;
+            r0      = H5FD__rados_truncate(_file, dxpl, closing) < 0 ? -1 : 0;
+            f->par  = 1;
+        }
+        r0     = par_bcast_int(f, r0);
+        f->eof = f->eoa;
+        if (f->rank != 0)
+            f->stored_size = f->eoa;
+        return r0;
+    }
     if (f->eoa < f->eof) {
         haddr_t  old   = f->eof > f->stored_size ? f->eof : f->stored_size;
         uint64_t keep  = nstripes(f, f->eoa);
@@ -1164,7 +1375,7 @@ static herr_t H5FD__rados_lock(H5FD_t *_file, hbool_t rw)
     int           r;
     if (wb_drain(f) < 0)
         return -1;
-    if (!f->fa.locking)
+    if (!f->fa.locking || f->rank != 0) /* parallel: rank 0 holds it for all */
         return 0;
     if (rw)
         r = rados_lock_exclusive(f->io, f->oid0, LOCK_NAME, f->cookie, "hdf5 writer", NULL, 0);
@@ -1207,13 +1418,29 @@ static herr_t H5FD__rados_delete(const char *name, hid_t fapl_id)
     memset(&f, 0, sizeof f);
     if (resolve_fapl(fapl_id, &f.fa) < 0)
         return -1;
+#ifdef H5_HAVE_PARALLEL
+    /* parallel: H5Fdelete is called on every rank; rank 0 removes */
+    MPI_Comm par_c    = MPI_COMM_NULL;
+    if (f.fa.mpi) {
+        int rk = 0, res = 0;
+        par_c  = f.fa.has_comm ? f.fa.comm : MPI_COMM_WORLD;
+        MPI_Comm_rank(par_c, &rk);
+        if (rk != 0) {
+            MPI_Bcast(&res, 1, MPI_INT, 0, par_c);
+            return res;
+        }
+    }
+#endif
     const char *obj = split_name(name, &f.fa);
     if (!*obj) {
         ERR(H5E_BADVALUE, "no object name in '%s'", name);
-        return -1;
+        ret = -1;
+        goto done;
     }
-    if (open_ioctx(&f.fa, &f.io) < 0)
-        return -1;
+    if (open_ioctx(&f.fa, &f.io) < 0) {
+        ret = -1;
+        goto done;
+    }
     f.name   = (char *)obj;
     f.oidlen = strlen(obj) + 18;
     f.oid0   = malloc(f.oidlen);
@@ -1236,14 +1463,44 @@ static herr_t H5FD__rados_delete(const char *name, hid_t fapl_id)
 out:
     free(f.oid0);
     rados_ioctx_destroy(f.io);
+done:
+#ifdef H5_HAVE_PARALLEL
+    if (par_c != MPI_COMM_NULL) {
+        int res = ret < 0 ? -1 : 0;
+        MPI_Bcast(&res, 1, MPI_INT, 0, par_c);
+    }
+#endif
     return ret;
 }
 
 static herr_t H5FD__rados_ctl(H5FD_t *_file, uint64_t op, uint64_t flags, const void *in, void **out)
 {
-    (void)_file;
     (void)in;
+#ifdef H5_HAVE_PARALLEL
+    H5FD_rados_t *f = (H5FD_rados_t *)_file;
+    if (f && f->par && out && *out) {
+        switch (op) {
+            case H5FD_CTL_GET_MPI_COMMUNICATOR_OPCODE:
+                **(MPI_Comm **)out = f->hcomm;
+                return 0;
+            case H5FD_CTL_GET_MPI_INFO_OPCODE:
+                **(MPI_Info **)out = MPI_INFO_NULL;
+                return 0;
+            case H5FD_CTL_GET_MPI_RANK_OPCODE:
+                **(int **)out = f->rank;
+                return 0;
+            case H5FD_CTL_GET_MPI_SIZE_OPCODE:
+                **(int **)out = f->nranks;
+                return 0;
+            case H5FD_CTL_GET_MPI_FILE_SYNC_OPCODE:
+                **(bool **)out = false; /* acknowledged RADOS writes are visible */
+                return 0;
+        }
+    }
+#else
+    (void)_file;
     (void)out;
+#endif
     if (flags & H5FD_CTL_FAIL_IF_UNKNOWN_FLAG) {
         ERR(H5E_FCNTL, "unknown ctl op %" PRIu64, op);
         return -1;
@@ -1315,6 +1572,7 @@ herr_t H5Pset_fapl_rados(hid_t fapl_id, const H5FD_rados_fapl_t *fa)
         memset(&def, 0, sizeof def);
         def.locking   = -1;
         def.writeback = -1;
+        def.mpi       = -1;
         fa          = &def;
     }
     hid_t id = H5FD_rados_init();
@@ -1322,6 +1580,24 @@ herr_t H5Pset_fapl_rados(hid_t fapl_id, const H5FD_rados_fapl_t *fa)
         return -1;
     return H5Pset_driver(fapl_id, id, fa);
 }
+
+#ifdef H5_HAVE_PARALLEL
+herr_t H5Pset_fapl_rados_mpi(hid_t fapl_id, const H5FD_rados_fapl_t *fa, MPI_Comm comm)
+{
+    H5FD_rados_fapl_t v;
+    if (fa)
+        v = *fa;
+    else {
+        memset(&v, 0, sizeof v);
+        v.locking   = -1;
+        v.writeback = -1;
+    }
+    v.mpi      = 1;
+    v.has_comm = 1;
+    v.comm     = comm;
+    return H5Pset_fapl_rados(fapl_id, &v);
+}
+#endif
 
 /* Dynamic loading: HDF5_DRIVER=rados with HDF5_PLUGIN_PATH set. */
 H5PL_type_t H5PLget_plugin_type(void)

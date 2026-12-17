@@ -11,6 +11,7 @@
  *         namespace; datasets chunked at the per-rank slice (no read-modify-
  *         write). Needs a binary built with -DWITH_VOL_RADOS.
  *   vfd   h5fd-rados VFD, one file per rank (HDF5_DRIVER_CONFIG gives pool).
+ *   vfdsh h5fd-rados VFD in parallel mode (mpi=1), one shared file.
  *   mpio  HDF5 MPI-IO driver, one shared file (local path).
  *   fpp   HDF5 sec2 driver, one file per rank (local path).
  *
@@ -45,7 +46,7 @@ static const char *mode;
         }                                                                                           \
     } while (0)
 
-static int shared(void) { return !strcmp(mode, "vol") || !strcmp(mode, "mpio"); }
+static int shared(void) { return !strcmp(mode, "vol") || !strcmp(mode, "mpio") || !strcmp(mode, "vfdsh"); }
 
 static hid_t fapl(void)
 {
@@ -61,9 +62,17 @@ static hid_t fapl(void)
         CHECK(H5Pset_fapl_mpio(p, MPI_COMM_WORLD, MPI_INFO_NULL));
         CHECK(H5Pset_all_coll_metadata_ops(p, 1));
         CHECK(H5Pset_coll_metadata_write(p, 1));
-    } else if (!strcmp(mode, "vfd")) {
+    } else if (!strcmp(mode, "vfd") || !strcmp(mode, "vfdsh")) {
         const char *cfg = getenv("HDF5_DRIVER_CONFIG");
-        CHECK(H5Pset_driver_by_name(p, "rados", cfg ? cfg : ""));
+        char        buf[1024];
+        snprintf(buf, sizeof buf, "%s%s", cfg ? cfg : "", strcmp(mode, "vfdsh") ? "" : ",mpi=1");
+        CHECK(H5Pset_driver_by_name(p, "rados", buf));
+        /* COLLMD=1: collective metadata reads (rank 0 reads, broadcasts) and
+         * writes (dirty metadata handed over as one vector) */
+        if (!strcmp(mode, "vfdsh") && getenv("COLLMD") && atoi(getenv("COLLMD"))) {
+            CHECK(H5Pset_all_coll_metadata_ops(p, 1));
+            CHECK(H5Pset_coll_metadata_write(p, 1));
+        }
     } else if (!strcmp(mode, "fpp")) {
         CHECK(H5Pset_fapl_sec2(p));
     } else {
@@ -78,7 +87,7 @@ static hid_t dxpl(void)
     hid_t p = H5Pcreate(H5P_DATASET_XFER);
     if (!strcmp(mode, "mpio"))
         CHECK(H5Pset_dxpl_mpio(p, H5FD_MPIO_COLLECTIVE));
-    if (!strcmp(mode, "vfd"))
+    if (!strcmp(mode, "vfd") || !strcmp(mode, "vfdsh"))
         CHECK(H5Pset_selection_io(p, H5D_SELECTION_IO_MODE_ON));
     return p;
 }
@@ -108,7 +117,7 @@ int main(int argc, char **argv)
     MPI_Comm_size(MPI_COMM_WORLD, &nranks);
     if (argc < 3) {
         if (!rank)
-            fprintf(stderr, "usage: vpic_bench vol|vfd|mpio|fpp NAME [particles_per_rank] [meta_datasets]\n");
+            fprintf(stderr, "usage: vpic_bench vol|vfd|vfdsh|mpio|fpp NAME [particles_per_rank] [meta_datasets]\n");
         MPI_Finalize();
         return 2;
     }

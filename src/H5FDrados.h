@@ -24,6 +24,11 @@ typedef struct H5FD_rados_fapl_t {
     uint64_t stripe_unit;                   /* bytes per object, new files */
     int      locking;                       /* -1 default, 0 off, 1 on */
     int      writeback;                     /* -1 default, 0 off, 1 on */
+    int      mpi;                           /* -1 default, 0 off, 1 on (parallel builds) */
+#ifdef H5_HAVE_PARALLEL
+    int      has_comm;                      /* comm below set by H5Pset_fapl_rados_mpi() */
+    MPI_Comm comm;                          /* otherwise MPI_COMM_WORLD when mpi=1 */
+#endif
 } H5FD_rados_fapl_t;
 
 #ifdef __cplusplus
@@ -32,6 +37,11 @@ extern "C" {
 
 hid_t  H5FD_rados_init(void);
 herr_t H5Pset_fapl_rados(hid_t fapl_id, const H5FD_rados_fapl_t *fa);
+#ifdef H5_HAVE_PARALLEL
+/* Parallel mode: every rank of comm opens the same file collectively. The
+ * communicator must stay valid until the file is open. */
+herr_t H5Pset_fapl_rados_mpi(hid_t fapl_id, const H5FD_rados_fapl_t *fa, MPI_Comm comm);
+#endif
 
 #ifdef __cplusplus
 }
