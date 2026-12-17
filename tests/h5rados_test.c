@@ -56,7 +56,11 @@ static hid_t dxpl(void)
 static hid_t fapl(void)
 {
     hid_t p = H5Pcreate(H5P_FILE_ACCESS);
-    CHECK(H5Pset_fapl_rados(p, NULL));
+    /* TEST_SEC2=1: HDF5's POSIX driver on a local path, as a baseline */
+    if (getenv("TEST_SEC2") && atoi(getenv("TEST_SEC2")))
+        CHECK(H5Pset_fapl_sec2(p));
+    else
+        CHECK(H5Pset_fapl_rados(p, NULL));
     /* chunks that fit the chunk cache bypass selection I/O: switch it off */
     if (getenv("SELECTION_IO") && atoi(getenv("SELECTION_IO")))
         CHECK(H5Pset_cache(p, 0, 0, 0, 1.0));

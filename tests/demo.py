@@ -26,9 +26,9 @@ ds = xr.Dataset(
     {"t2m": (("time", "lat", "lon"), np.random.default_rng(0).normal(280, 10, (365, 90, 180)).astype("f4"))},
     coords={"time": times, "lat": np.linspace(-89, 89, 90), "lon": np.linspace(-179, 179, 180)},
     attrs={"title": "synthetic 2 m temperature"})
-ds.to_netcdf("demo/climate.nc", engine="h5netcdf")
+ds.to_netcdf("/demo/climate.nc", engine="h5netcdf")
 print(f"xarray to_netcdf ({ds.nbytes/2**20:.0f} MiB): {time.time()-t:.2f} s")
 t = time.time()
-back = xr.open_dataset("demo/climate.nc", engine="h5netcdf")
+back = xr.open_dataset("/demo/climate.nc", engine="h5netcdf")
 jan = back.t2m.sel(time="2026-01").mean().item()
 print(f"xarray open + January mean {jan:.3f} K: {time.time()-t:.2f} s; identical:", bool((back.t2m.values == ds.t2m.values).all()))

@@ -283,7 +283,10 @@ static int resolve_fapl(hid_t fapl_id, H5FD_rados_fapl_t *out)
     return 0;
 }
 
-/* "rados://pool/name" overrides the pool; anything else is the object name. */
+/* "rados://pool/name" overrides the pool; anything else is the object name.
+ * Leading slashes are dropped: the pool is the root, so "/run/a.h5" and
+ * "run/a.h5" are the same file. Tools that make paths absolute (xarray does)
+ * should be given "/run/a.h5"-style names. */
 static const char *split_name(const char *name, H5FD_rados_fapl_t *fa)
 {
     if (!strncmp(name, "rados://", 8)) {
@@ -291,10 +294,12 @@ static const char *split_name(const char *name, H5FD_rados_fapl_t *fa)
         const char *slash = strchr(p, '/');
         if (slash && slash != p) {
             snprintf(fa->pool, sizeof fa->pool, "%.*s", (int)(slash - p), p);
-            return slash + 1;
-        }
-        return p;
+            name = slash + 1;
+        } else
+            name = p;
     }
+    while (*name == '/')
+        name++;
     return name;
 }
 
@@ -1199,6 +1204,10 @@ static herr_t H5FD__rados_delete(const char *name, hid_t fapl_id)
     if (resolve_fapl(fapl_id, &f.fa) < 0)
         return -1;
     const char *obj = split_name(name, &f.fa);
+    if (!*obj) {
+        ERR(H5E_BADVALUE, "no object name in '%s'", name);
+        return -1;
+    }
     if (open_ioctx(&f.fa, &f.io) < 0)
         return -1;
     f.name   = (char *)obj;
