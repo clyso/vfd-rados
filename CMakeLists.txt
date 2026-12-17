@@ -1,0 +1,17 @@
+# Copyright (c) 2026 Clyso Technologies Inc.
+cmake_minimum_required(VERSION 3.16)
+project(h5fd_rados C)
+
+set(CMAKE_C_STANDARD 11)
+find_path(HDF5_INCLUDE_DIR hdf5.h HINTS ${HDF5_ROOT}/include)
+find_library(HDF5_LIBRARY hdf5 HINTS ${HDF5_ROOT}/lib)
+find_path(RADOS_INCLUDE_DIR rados/librados.h HINTS ${RADOS_ROOT}/include)
+find_library(RADOS_LIBRARY rados HINTS ${RADOS_ROOT}/lib)
+
+add_library(h5fd_rados SHARED src/H5FDrados.c)
+target_include_directories(h5fd_rados PUBLIC src ${HDF5_INCLUDE_DIR} ${RADOS_INCLUDE_DIR})
+target_link_libraries(h5fd_rados ${RADOS_LIBRARY} ${HDF5_LIBRARY} pthread)
+target_compile_options(h5fd_rados PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+add_executable(h5rados_test tests/h5rados_test.c)
+target_link_libraries(h5rados_test h5fd_rados ${HDF5_LIBRARY} m)

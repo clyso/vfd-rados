@@ -1,0 +1,40 @@
+/*
+ * H5FDrados: an HDF5 virtual file driver that stores an HDF5 file in RADOS.
+ *
+ * Copyright (c) 2026 Clyso Technologies Inc.
+ */
+#ifndef H5FDRADOS_H
+#define H5FDRADOS_H
+
+#include <hdf5.h>
+#include <stdint.h>
+
+#define H5FD_RADOS_NAME  "rados"
+#define H5FD_RADOS_VALUE ((H5FD_class_value_t)(777)) /* unregistered: prototype */
+
+#define H5FD_RADOS_STR_MAX 256
+
+/* File access properties. Any empty string falls back to the config string
+ * given with HDF5_DRIVER_CONFIG, then to the environment, then to defaults. */
+typedef struct H5FD_rados_fapl_t {
+    char     conf[H5FD_RADOS_STR_MAX];      /* ceph.conf path ($CEPH_CONF) */
+    char     id[H5FD_RADOS_STR_MAX];        /* client id without "client." */
+    char     pool[H5FD_RADOS_STR_MAX];      /* pool name */
+    char     nspace[H5FD_RADOS_STR_MAX];    /* RADOS namespace */
+    uint64_t stripe_unit;                   /* bytes per object, new files */
+    int      locking;                       /* -1 default, 0 off, 1 on */
+    int      writeback;                     /* -1 default, 0 off, 1 on */
+} H5FD_rados_fapl_t;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+hid_t  H5FD_rados_init(void);
+herr_t H5Pset_fapl_rados(hid_t fapl_id, const H5FD_rados_fapl_t *fa);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
