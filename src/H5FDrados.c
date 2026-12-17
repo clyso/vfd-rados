@@ -251,7 +251,11 @@ static int resolve_fapl(hid_t fapl_id, H5FD_rados_fapl_t *out)
     out->locking   = -1;
     out->writeback = -1;
     if (fapl_id != H5P_DEFAULT && fapl_id != H5I_INVALID_HID)
-        fa = H5Pget_driver_info(fapl_id);
+        H5E_BEGIN_TRY /* no driver info when set by name with a config string */
+        {
+            fa = H5Pget_driver_info(fapl_id);
+        }
+        H5E_END_TRY
     if (fa)
         *out = *fa;
 
