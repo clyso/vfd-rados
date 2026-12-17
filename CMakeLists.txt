@@ -12,6 +12,9 @@ add_library(h5fd_rados SHARED src/H5FDrados.c)
 target_include_directories(h5fd_rados PUBLIC src ${HDF5_INCLUDE_DIR} ${RADOS_INCLUDE_DIR})
 target_link_libraries(h5fd_rados ${RADOS_LIBRARY} ${HDF5_LIBRARY} pthread)
 target_compile_options(h5fd_rados PRIVATE -Wall -Wextra -Wno-unused-parameter)
+# HDF5 dlclose()s plugins at exit; librados cannot be unloaded safely, so never
+# unload this library (which keeps librados resident too).
+target_link_options(h5fd_rados PRIVATE -Wl,-z,nodelete)
 
 add_executable(h5rados_test tests/h5rados_test.c)
 target_link_libraries(h5rados_test h5fd_rados ${HDF5_LIBRARY} m)

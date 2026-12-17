@@ -79,10 +79,49 @@ typedef struct conn_t {
 } conn_t;
 
 static conn_t         *conns;
+
+/* Open files, so that the exit handler can flush them before librados goes. */
+struct H5FD_rados_t;
+static struct H5FD_rados_t *open_files[256];
+static int                  n_open;
+static void                 detach_all(void);
 static pthread_mutex_t conns_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void shutdown_all(void)
+{
+    pthread_mutex_lock(&conns_lock);
+    while (conns) {
+        conn_t *c = conns;
+        conns     = c->next;
+        rados_shutdown(c->cluster);
+        free(c);
+    }
+    pthread_mutex_unlock(&conns_lock);
+}
+
+/* librados is loaded by this plugin, after HDF5 registered its own exit
+ * cleanup. At exit, librados' global destructors therefore run before
+ * HDF5 terminates this driver, and a rados_shutdown() from there crashes.
+ * Registering our own handler after librados is loaded makes it run first. */
+static void at_exit(void)
+{
+    if (debug_level())
+        fprintf(stderr, "h5fd-rados: exit: %d open file(s)\n", n_open);
+    /* Let HDF5 flush and close what is still open while librados is alive
+     * (HDF5 would do the same at exit, only too late for us). */
+    if (n_open > 0)
+        H5close();
+    detach_all(); /* anything HDF5 could not close */
+    shutdown_all();
+}
 
 static rados_t get_cluster(const char *conf, const char *id)
 {
+    static int registered;
+    if (!registered) {
+        registered = 1;
+        atexit(at_exit);
+    }
     rados_t cluster = NULL;
     int     r;
 
@@ -276,6 +315,7 @@ typedef struct H5FD_rados_t {
     int               rdwr;
     int               locked;
     struct batch_s   *wb; /* write-behind: single writes in flight */
+    int               detached; /* flushed and cut off by the exit handler */
     char              cookie[64];
     /* statistics, printed with H5FD_RADOS_DEBUG=1 */
     uint64_t nread_ops, nwrite_ops, nread_bytes, nwrite_bytes, ncalls_read, ncalls_write;
@@ -493,14 +533,9 @@ static int wb_drain(H5FD_rados_t *f)
 
 static herr_t H5FD__rados_term(void)
 {
-    pthread_mutex_lock(&conns_lock);
-    while (conns) {
-        conn_t *c = conns;
-        conns     = c->next;
-        rados_shutdown(c->cluster);
-        free(c);
-    }
-    pthread_mutex_unlock(&conns_lock);
+    if (debug_level())
+        fprintf(stderr, "h5fd-rados: terminate (connections: %s)\n", conns ? "yes" : "none");
+    shutdown_all();
     H5FD_RADOS_g = H5I_INVALID_HID;
     return 0;
 }
@@ -626,6 +661,10 @@ static H5FD_t *H5FD__rados_open(const char *name, unsigned flags, hid_t fapl_id,
         f->wb = malloc(sizeof *f->wb);
         batch_init(f->wb, f);
     }
+    pthread_mutex_lock(&conns_lock);
+    if (n_open < (int)(sizeof open_files / sizeof open_files[0]))
+        open_files[n_open++] = f;
+    pthread_mutex_unlock(&conns_lock);
 
     if (debug_level())
         fprintf(stderr, "h5fd-rados: open %s/%s size=%" PRIu64 " su=%" PRIu64 " %s\n", f->fa.pool,
@@ -643,21 +682,70 @@ fail:
     return NULL;
 }
 
-static herr_t H5FD__rados_close(H5FD_t *_file)
+static void unregister_file(H5FD_rados_t *f)
 {
-    H5FD_rados_t *f   = (H5FD_rados_t *)_file;
-    herr_t        ret = 0;
+    pthread_mutex_lock(&conns_lock);
+    for (int i = 0; i < n_open; i++)
+        if (open_files[i] == f) {
+            open_files[i] = open_files[--n_open];
+            break;
+        }
+    pthread_mutex_unlock(&conns_lock);
+}
 
+/* Flush and release one file's RADOS state. */
+static herr_t file_release(H5FD_rados_t *f)
+{
+    herr_t ret = 0;
     if (wb_drain(f) < 0)
         ret = -1;
     if (f->wb) {
         free(f->wb->oid);
         free(f->wb);
+        f->wb = NULL;
     }
     if (f->rdwr && persist_size(f) < 0)
         ret = -1;
-    if (f->locked)
+    if (f->locked) {
         rados_unlock(f->io, f->oid0, LOCK_NAME, f->cookie);
+        f->locked = 0;
+    }
+    rados_ioctx_destroy(f->io);
+    f->io = NULL;
+    return ret;
+}
+
+static void detach_all(void)
+{
+    pthread_mutex_lock(&conns_lock);
+    int n = n_open;
+    H5FD_rados_t *files[256];
+    memcpy(files, open_files, n * sizeof files[0]);
+    pthread_mutex_unlock(&conns_lock);
+    for (int i = 0; i < n; i++) {
+        if (files[i]->detached)
+            continue;
+        if (file_release(files[i]) < 0)
+            fprintf(stderr, "h5fd-rados: flushing %s at exit failed\n", files[i]->name);
+        files[i]->detached = 1;
+    }
+}
+
+static herr_t H5FD__rados_close(H5FD_t *_file)
+{
+    H5FD_rados_t *f   = (H5FD_rados_t *)_file;
+    herr_t        ret = 0;
+
+    unregister_file(f);
+    if (f->detached) {
+        free(f->name);
+        free(f->oid0);
+        free(f);
+        return 0;
+    }
+
+    if (file_release(f) < 0)
+        ret = -1;
     if (debug_level())
         fprintf(stderr,
                 "h5fd-rados: close %s size=%" PRIu64 " reads: %" PRIu64 " calls %" PRIu64 " ops %" PRIu64
@@ -665,7 +753,6 @@ static herr_t H5FD__rados_close(H5FD_t *_file)
                 " selection %" PRIu64 "\n",
                 f->name, (uint64_t)f->eof, f->ncalls_read, f->nread_ops, f->nread_bytes, f->ncalls_write,
                 f->nwrite_ops, f->nwrite_bytes, f->nvector_calls, f->nselection_calls);
-    rados_ioctx_destroy(f->io);
     free(f->name);
     free(f->oid0);
     free(f);
