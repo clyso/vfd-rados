@@ -1,0 +1,107 @@
+# Copyright (c) 2026 Clyso Technologies Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Build against HDF5 1.14 and 2.x, serial and parallel (and once with
+# AddressSanitizer), and run the tests against a single-node Ceph cluster in
+# a container on the runner.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: HDF5 ${{ matrix.hdf5 }}${{ matrix.parallel && ' parallel' || '' }}${{ matrix.asan && ' asan' || '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        hdf5: ["1.14.6", "2.3.0"]
+        parallel: [false, true]
+        asan: [false]
+        include:
+          - hdf5: "2.3.0"
+            parallel: false
+            asan: true
+    env:
+      CEPH_CONF: /etc/ceph/ceph.conf
+      H5RADOS_TEST_POOL: h5rados-test
+      HDF5_ROOT: ${{ github.workspace }}/../hdf5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start a single-node Ceph cluster
+        run: docker run -d --name ceph --net=host -e CEPH_RGW=false ghcr.io/clyso/ceph-test:v20
+
+      - name: Install packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends librados-dev ceph-common cmake ninja-build zlib1g-dev \
+            ${{ matrix.parallel && 'libopenmpi-dev openmpi-bin' || '' }}
+
+      - name: Cache HDF5
+        id: cache-hdf5
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.HDF5_ROOT }}
+          key: hdf5-${{ matrix.hdf5 }}-${{ matrix.parallel && 'par' || 'ser' }}-ubuntu-24.04-v1
+
+      - name: Build HDF5 ${{ matrix.hdf5 }}
+        if: steps.cache-hdf5.outputs.cache-hit != 'true'
+        run: |
+          case "${{ matrix.hdf5 }}" in 1.*) tag=hdf5_${{ matrix.hdf5 }} ;; *) tag=${{ matrix.hdf5 }} ;; esac
+          mkdir -p /tmp/hdf5-src
+          curl -fsSL "https://github.com/HDFGroup/hdf5/archive/refs/tags/$tag.tar.gz" | tar xz -C /tmp/hdf5-src --strip-components=1
+          ${{ matrix.parallel && 'export CC=mpicc' || '' }}
+          cmake -S /tmp/hdf5-src -B /tmp/hdf5-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$HDF5_ROOT" -DBUILD_TESTING=OFF -DHDF5_BUILD_EXAMPLES=OFF \
+            -DHDF5_BUILD_FORTRAN=OFF -DHDF5_BUILD_CPP_LIB=OFF -DHDF5_BUILD_JAVA=OFF \
+            -DHDF5_ENABLE_ZLIB_SUPPORT=ON -DHDF5_ENABLE_Z_LIB_SUPPORT=ON \
+            -DHDF5_ENABLE_PARALLEL=${{ matrix.parallel && 'ON' || 'OFF' }}
+          cmake --build /tmp/hdf5-build
+          cmake --install /tmp/hdf5-build
+
+      - name: Build h5fd-rados
+        run: |
+          ${{ matrix.parallel && 'export CC=mpicc' || '' }}
+          cmake -S . -B build -G Ninja -DHDF5_ROOT="$HDF5_ROOT" -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            ${{ matrix.asan && '-DCMAKE_C_FLAGS="-fsanitize=address -fno-omit-frame-pointer"' || '' }}
+          cmake --build build
+
+      - name: Install h5py from source
+        if: ${{ !matrix.parallel && !matrix.asan }}
+        run: |
+          python3 -m venv ~/venv
+          ~/venv/bin/pip install -q numpy
+          HDF5_DIR="$HDF5_ROOT" ~/venv/bin/pip install -q --no-binary=h5py h5py
+          ~/venv/bin/pip install -q xarray pandas h5netcdf
+
+      - name: Wait for the cluster, make the test pool
+        run: |
+          timeout 300 sh -c 'until docker logs ceph 2>&1 | grep -q "ceph-test ready"; do sleep 3; done'
+          sudo mkdir -p /etc/ceph
+          docker cp ceph:/etc/ceph/ceph.conf /tmp/ceph.conf
+          docker cp ceph:/etc/ceph/ceph.client.admin.keyring /tmp/keyring
+          sudo install -m 644 /tmp/ceph.conf /etc/ceph/ceph.conf
+          sudo install -m 644 /tmp/keyring /etc/ceph/ceph.client.admin.keyring
+          docker exec ceph ceph osd pool create "$H5RADOS_TEST_POOL" 8
+          docker exec ceph ceph osd pool application enable "$H5RADOS_TEST_POOL" hdf5
+          ceph -s
+
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          [ -d ~/venv ] && . ~/venv/bin/activate
+          export PATH="$HDF5_ROOT/bin:$PATH"
+          tests/run_tests.sh
+
+      - name: Cluster log on failure
+        if: failure()
+        run: docker logs ceph 2>&1 | tail -100
