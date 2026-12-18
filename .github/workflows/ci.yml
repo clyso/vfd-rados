@@ -112,7 +112,8 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0
         run: |
           [ -d ~/venv ] && . ~/venv/bin/activate
-          export PATH="$HDF5_ROOT/bin:$PATH"
+          # h5dump, built without ASan, cannot load the ASan-built plugin
+          ${{ !matrix.asan && 'export PATH="$HDF5_ROOT/bin:$PATH"' || '' }}
           tests/run_tests.sh
 
       - name: Cluster log on failure
