@@ -1,3 +1,11 @@
+"""h5py and xarray on h5fd-rados: run with the driver selected, e.g.
+
+  HDF5_PLUGIN_PATH=build HDF5_DRIVER=rados HDF5_DRIVER_CONFIG=pool=hdf5 \\
+      python3 examples/xarray_demo.py
+
+Copyright (c) 2026 Clyso Technologies Inc.
+SPDX-License-Identifier: Apache-2.0
+"""
 import time, numpy as np, h5py, xarray as xr, pandas as pd
 
 # 1. plain h5py: groups, chunked + compressed datasets, attributes, resize

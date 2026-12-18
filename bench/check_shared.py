@@ -1,3 +1,9 @@
+"""Read a file vpic_bench wrote in a shared mode, serially through h5py, and
+check every value: python3 check_shared.py NAME PARTICLES_PER_RANK RANKS.
+
+Copyright (c) 2026 Clyso Technologies Inc.
+SPDX-License-Identifier: Apache-2.0
+"""
 import sys, numpy as np, h5py
 n_rank, ranks = int(sys.argv[2]), int(sys.argv[3])
 with h5py.File(sys.argv[1], "r") as f:

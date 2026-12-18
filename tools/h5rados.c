@@ -3,6 +3,7 @@
  * /vsirados/ prototype, which uses the same layout) in a RADOS pool.
  *
  * Copyright (c) 2026 Clyso Technologies Inc.
+ * SPDX-License-Identifier: Apache-2.0
  *
  *   h5rados [-c ceph.conf] [-i id] [-p pool] [-N namespace] COMMAND ...
  *
@@ -38,6 +39,9 @@
 #define DEFAULT_SU   ((uint64_t)4 << 20)
 #define STRIPE0_SFX  ".0000000000000000"
 #define INFLIGHT     16
+#ifndef H5FD_RADOS_VERSION
+#define H5FD_RADOS_VERSION "unknown"
+#endif
 
 static rados_t       cluster;
 static rados_ioctx_t io;
@@ -934,6 +938,10 @@ int main(int argc, char **argv)
     const char *conf = getenv("CEPH_CONF"), *id = getenv("H5FD_RADOS_ID"), *e;
     snprintf(pool, sizeof pool, "%s", (e = getenv("H5FD_RADOS_POOL")) ? e : "hdf5");
     snprintf(nspace, sizeof nspace, "%s", (e = getenv("H5FD_RADOS_NAMESPACE")) ? e : "");
+    if (argc > 1 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V"))) {
+        printf("h5rados %s\n", H5FD_RADOS_VERSION);
+        return 0;
+    }
     int opt;
     while ((opt = getopt(argc, argv, "+c:i:p:N:h")) != -1) {
         switch (opt) {
