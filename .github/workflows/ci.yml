@@ -31,13 +31,13 @@ jobs:
             asan: true
     env:
       CEPH_CONF: /etc/ceph/ceph.conf
+      CEPH_ARGS: --id h5test
+      H5FD_RADOS_ID: h5test
       H5RADOS_TEST_POOL: h5rados-test
       HDF5_ROOT: ${{ github.workspace }}/../hdf5
     steps:
       - uses: actions/checkout@v4
 
-      # Ceph 19 (squid), matching Ubuntu 24.04's librados: a Ceph 20+ cluster
-      # makes its admin key in a format the squid client cannot read.
       - name: Start a single-node Ceph cluster
         run: docker run -d --name ceph --net=host -e CEPH_RGW=false ghcr.io/clyso/ceph-test:v19
 
@@ -84,17 +84,23 @@ jobs:
           HDF5_DIR="$HDF5_ROOT" ~/venv/bin/pip install -q --no-binary=h5py h5py
           ~/venv/bin/pip install -q xarray pandas h5netcdf
 
-      - name: Wait for the cluster, make the test pool
+      # The tests run as a client with the capabilities the README documents.
+      # Its key is made here by Ubuntu's ceph-authtool: the image's own keys
+      # use a newer key format that Ubuntu's Ceph 19 client cannot read.
+      - name: Wait for the cluster, make the test pool and client
         run: |
           timeout 300 sh -c 'until docker logs ceph 2>&1 | grep -q "ceph-test ready"; do sleep 3; done'
-          sudo mkdir -p /etc/ceph
-          docker cp ceph:/etc/ceph/ceph.conf /tmp/ceph.conf
-          docker cp ceph:/etc/ceph/ceph.client.admin.keyring /tmp/keyring
-          sudo install -m 644 /tmp/ceph.conf /etc/ceph/ceph.conf
-          sudo install -m 644 /tmp/keyring /etc/ceph/ceph.client.admin.keyring
           docker exec ceph ceph osd pool create "$H5RADOS_TEST_POOL" 8
           docker exec ceph ceph osd pool application enable "$H5RADOS_TEST_POOL" hdf5
-          ceph -s
+          ceph-authtool --create-keyring /tmp/keyring --gen-key -n client.h5test \
+            --cap mon 'allow r' --cap osd "allow rwx pool=$H5RADOS_TEST_POOL"
+          docker cp /tmp/keyring ceph:/tmp/h5test.keyring
+          docker exec ceph ceph auth import -i /tmp/h5test.keyring
+          docker cp ceph:/etc/ceph/ceph.conf /tmp/ceph.conf
+          sudo mkdir -p /etc/ceph
+          sudo install -m 644 /tmp/ceph.conf /etc/ceph/ceph.conf
+          sudo install -m 644 /tmp/keyring /etc/ceph/ceph.client.h5test.keyring
+          ceph --id h5test -s
 
       - name: Test
         env:
