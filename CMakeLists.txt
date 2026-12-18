@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Clyso Technologies Inc.
 # SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.16)
-project(h5fd_rados VERSION 0.1.0 LANGUAGES C)
+project(vfd_rados VERSION 0.1.0 LANGUAGES C)
 
 include(GNUInstallDirs)
 set(CMAKE_C_STANDARD 11)
@@ -50,18 +50,18 @@ message(STATUS "librados: ${RADOS_LIBRARY}")
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
 
 # --------------------------------------------------------------- driver
-add_library(h5fd_rados SHARED src/H5FDrados.c)
-target_include_directories(h5fd_rados PUBLIC
+add_library(hdf5_vfd_rados SHARED src/H5FDrados.c)
+target_include_directories(hdf5_vfd_rados PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src> ${HDF5_INCLUDE_DIR} ${RADOS_INCLUDE_DIR})
-target_link_libraries(h5fd_rados PUBLIC ${HDF5_LIBRARY} PRIVATE ${RADOS_LIBRARY} pthread)
+target_link_libraries(hdf5_vfd_rados PUBLIC ${HDF5_LIBRARY} PRIVATE ${RADOS_LIBRARY} pthread)
 if(HDF5_IS_PARALLEL)
-  target_link_libraries(h5fd_rados PUBLIC MPI::MPI_C)
+  target_link_libraries(hdf5_vfd_rados PUBLIC MPI::MPI_C)
 endif()
-target_compile_options(h5fd_rados PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_compile_options(hdf5_vfd_rados PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # HDF5 dlclose()s plugins at exit; librados cannot be unloaded safely, so never
 # unload this library (which keeps librados resident too).
-target_link_options(h5fd_rados PRIVATE -Wl,-z,nodelete)
-set_target_properties(h5fd_rados PROPERTIES PUBLIC_HEADER src/H5FDrados.h)
+target_link_options(hdf5_vfd_rados PRIVATE -Wl,-z,nodelete)
+set_target_properties(hdf5_vfd_rados PROPERTIES PUBLIC_HEADER src/H5FDrados.h)
 
 # h5rados: ls/stat/get/put/rm/... for files in a pool (librados only)
 add_executable(h5rados tools/h5rados.c)
@@ -70,7 +70,7 @@ target_link_libraries(h5rados ${RADOS_LIBRARY} pthread)
 target_compile_definitions(h5rados PRIVATE H5FD_RADOS_VERSION="${PROJECT_VERSION}")
 target_compile_options(h5rados PRIVATE -Wall -Wextra)
 
-install(TARGETS h5fd_rados h5rados
+install(TARGETS hdf5_vfd_rados h5rados
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
@@ -78,9 +78,9 @@ install(TARGETS h5fd_rados h5rados
 # ---------------------------------------------------------------- tests
 if(H5FD_RADOS_BUILD_TESTS)
   add_executable(h5rados_test tests/h5rados_test.c)
-  target_link_libraries(h5rados_test h5fd_rados m)
+  target_link_libraries(h5rados_test hdf5_vfd_rados m)
   add_executable(example_create examples/create.c)
-  target_link_libraries(example_create h5fd_rados)
+  target_link_libraries(example_create hdf5_vfd_rados)
   add_executable(h5file tests/h5file.c)
   target_include_directories(h5file PRIVATE ${HDF5_INCLUDE_DIR})
   target_link_libraries(h5file ${HDF5_LIBRARY})

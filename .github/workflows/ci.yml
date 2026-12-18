@@ -79,7 +79,7 @@ jobs:
 
       # With ASan, programs that load the plugin (and so C++ librados) only
       # later need libstdc++ from the start, or ASan cannot intercept throws.
-      - name: Build h5fd-rados
+      - name: Build vfd-rados
         run: |
           ${{ matrix.parallel && 'export CC=mpicc' || '' }}
           cmake -S . -B build -G Ninja -DHDF5_ROOT="$HDF5_ROOT" -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \

@@ -1,4 +1,4 @@
-"""h5py and xarray on h5fd-rados: run with the driver selected, e.g.
+"""h5py and xarray on vfd-rados: run with the driver selected, e.g.
 
   HDF5_PLUGIN_PATH=build HDF5_DRIVER=rados HDF5_DRIVER_CONFIG=pool=hdf5 \\
       python3 examples/xarray_demo.py

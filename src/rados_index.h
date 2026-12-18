@@ -1,5 +1,5 @@
 /*
- * The file index shared by the h5fd-rados driver and the h5rados tool: one
+ * The file index shared by the vfd-rados driver and the h5rados tool: one
  * index per directory, split into fragments as it grows.
  *
  * Copyright (c) 2026 Clyso Technologies Inc.

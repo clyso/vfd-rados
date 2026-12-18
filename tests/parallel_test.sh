@@ -1,5 +1,5 @@
 #!/bin/bash
-# Parallel HDF5 through h5fd-rados: file per rank, one shared file (with and
+# Parallel HDF5 through vfd-rados: file per rank, one shared file (with and
 # without collective metadata), a serial reader of the shared file, and index
 # splits under concurrent creates and deletes.
 #

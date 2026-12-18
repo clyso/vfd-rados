@@ -1,14 +1,14 @@
-# h5fd-rados
+# vfd-rados
 
 Store HDF5 and netCDF-4 files directly in Ceph RADOS: no filesystem, no
 gateway, no changes to the application.
 
-h5fd-rados is an HDF5 virtual file driver (VFD). It turns every byte HDF5
+vfd-rados is an HDF5 virtual file driver (VFD). It turns every byte HDF5
 reads or writes into RADOS object I/O, so an HDF5 file lives in a RADOS pool
 as a set of objects, and any HDF5 1.14+ application uses it unmodified:
 
 ```sh
-export HDF5_PLUGIN_PATH=/path/to/h5fd-rados/lib HDF5_DRIVER=rados HDF5_DRIVER_CONFIG="pool=hdf5"
+export HDF5_PLUGIN_PATH=/path/to/vfd-rados/lib HDF5_DRIVER=rados HDF5_DRIVER_CONFIG="pool=hdf5"
 h5dump runs/2026-12-17/step1.h5          # HDF5's own tools
 python3 -c 'import h5py; print(list(h5py.File("runs/2026-12-17/step1.h5")))'
 python3 -c 'import xarray as xr; print(xr.open_dataset("/climate/t2m.nc", engine="h5netcdf"))'
@@ -26,7 +26,7 @@ collectively, and every rank reads and writes the objects directly.
 HDF5 assumes a POSIX file. On Ceph that has meant CephFS, or copying files
 in and out of object storage. The RADOS objects underneath support what
 HDF5 actually needs, in-place writes at any offset and atomic per-object
-operations, which S3 objects do not. h5fd-rados maps HDF5's file straight
+operations, which S3 objects do not. vfd-rados maps HDF5's file straight
 onto them:
 
 - **No metadata server in the data path.** Opening a file is a few object
@@ -50,7 +50,7 @@ Needs:
 ```sh
 cmake -S . -B build -DHDF5_ROOT=/opt/hdf5     # CC=mpicc for a parallel HDF5
 cmake --build build
-cmake --install build --prefix /opt/h5fd-rados
+cmake --install build --prefix /opt/vfd-rados
 ```
 
 `RADOS_ROOT` may point at a librados installed elsewhere, or at a Ceph build
@@ -79,13 +79,13 @@ Then select the driver, either from the environment (any HDF5 application,
 no code change) or in code:
 
 ```sh
-export HDF5_PLUGIN_PATH=/opt/h5fd-rados/lib
+export HDF5_PLUGIN_PATH=/opt/vfd-rados/lib
 export HDF5_DRIVER=rados
 export HDF5_DRIVER_CONFIG="pool=hdf5,id=hdf5"
 ```
 
 ```c
-#include <H5FDrados.h>             /* link with -lh5fd_rados */
+#include <H5FDrados.h>             /* link with -lhdf5_vfd_rados */
 H5FD_rados_fapl_t fa = {0};
 strcpy(fa.pool, "hdf5");
 fa.locking = fa.writeback = fa.mpi = fa.index = -1;   /* -1: default */
@@ -184,8 +184,8 @@ NVMe cluster will follow.
 
 | | write MiB/s | read MiB/s |
 |---|---|---|
-| h5fd-rados, file per rank | 6,663 | 9,008 |
-| h5fd-rados, one shared file (collective metadata) | 4,965 | 7,589 |
+| vfd-rados, file per rank | 6,663 | 9,008 |
+| vfd-rados, one shared file (collective metadata) | 4,965 | 7,589 |
 | HDF5 MPI-IO on `/dev/shm` (same host, for reference) | 1,712 | 5,139 |
 
 Creating small files (16 ranks, one dataset each, a directory per rank):
@@ -206,7 +206,7 @@ Creating small files (16 ranks, one dataset each, a directory per rank):
 
 - [vol-rados](https://github.com/HDFGroup/vol-rados) from The HDF Group maps
   HDF5 objects (groups, datasets) to RADOS objects through HDF5's VOL layer.
-  h5fd-rados works one level lower: it keeps the HDF5 file format and stores
+  vfd-rados works one level lower: it keeps the HDF5 file format and stores
   the file, so every HDF5 feature and tool works, files move in and out
   unchanged, and applications need no code change.
 - HDF5's ROS3 driver reads HDF5 files from S3, read-only.
@@ -234,5 +234,5 @@ Report security problems as described in [SECURITY.md](SECURITY.md).
 Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 Copyright (c) 2026 Clyso Technologies Inc.
 
-HDF5 is a trademark of The HDF Group. h5fd-rados is an independent project,
+HDF5 is a trademark of The HDF Group. vfd-rados is an independent project,
 not endorsed by The HDF Group or the Ceph project.

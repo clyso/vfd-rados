@@ -1,6 +1,6 @@
 /*
  * storm: every MPI rank creates and closes K small HDF5 files through
- * h5fd-rados (one tiny dataset each), as a file-per-process checkpoint
+ * vfd-rados (one tiny dataset each), as a file-per-process checkpoint
  * does. Reports files/s across all ranks.
  *
  * Copyright (c) 2026 Clyso Technologies Inc.

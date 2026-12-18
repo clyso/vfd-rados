@@ -14,7 +14,7 @@
  * at arbitrary offsets, which RADOS objects allow and S3 objects do not.
  *
  * Use it unmodified from any HDF5 1.14 application (h5py, netCDF-4, xarray):
- *   HDF5_PLUGIN_PATH=<dir of libh5fd_rados.so> HDF5_DRIVER=rados \
+ *   HDF5_PLUGIN_PATH=<dir of libhdf5_vfd_rados.so> HDF5_DRIVER=rados \
  *   HDF5_DRIVER_CONFIG="pool=hdf5" h5dump myfile.h5
  * or link it and call H5Pset_fapl_rados().
  *
@@ -76,7 +76,7 @@ static void push_err(const char *func, int line, hid_t minor, const char *fmt, .
     va_end(ap);
     H5Epush2(H5E_DEFAULT, __FILE__, func, (unsigned)line, H5E_ERR_CLS, H5E_VFL, minor, "%s", msg);
     if (debug_level())
-        fprintf(stderr, "h5fd-rados: %s: %s\n", func, msg);
+        fprintf(stderr, "vfd-rados: %s: %s\n", func, msg);
 }
 #define ERR(minor, ...) push_err(__func__, __LINE__, minor, __VA_ARGS__)
 
@@ -119,7 +119,7 @@ static void shutdown_all(void)
 static void at_exit(void)
 {
     if (debug_level())
-        fprintf(stderr, "h5fd-rados: exit: %d open file(s)\n", n_open);
+        fprintf(stderr, "vfd-rados: exit: %d open file(s)\n", n_open);
     /* Let HDF5 flush and close what is still open while librados is alive
      * (HDF5 would do the same at exit, only too late for us). */
     if (n_open > 0)
@@ -208,7 +208,7 @@ static void set_key(H5FD_rados_fapl_t *fa, const char *k, const char *v)
     else if (!strcmp(k, "mpi"))
         fa->mpi = !(strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 || strcasecmp(v, "off") == 0);
     else if (debug_level())
-        fprintf(stderr, "h5fd-rados: ignoring unknown config key '%s'\n", k);
+        fprintf(stderr, "vfd-rados: ignoring unknown config key '%s'\n", k);
 }
 
 /* "key=value;key=value" (',' also separates). Only fills fields still unset. */
@@ -423,7 +423,7 @@ static void index_check_split(H5FD_rados_t *f)
     if (++n % (unsigned long)sample == 0) {
         int r = rindex_maybe_split(f->io, f->name, rindex_split_limit());
         if (r < 0 && debug_level())
-            fprintf(stderr, "h5fd-rados: splitting the index directory of %s: %s\n", f->name, strerror(-r));
+            fprintf(stderr, "vfd-rados: splitting the index directory of %s: %s\n", f->name, strerror(-r));
     }
 }
 
@@ -439,7 +439,7 @@ static void index_wait(H5FD_rados_t *f)
     if (r == -ECANCELED || r == -ENOENT || r == -ENODATA) /* the directory was split meanwhile */
         r = rindex_put(f->io, f->name, f->idx_size, f->su, f->idx_mtime);
     if (r < 0 && debug_level())
-        fprintf(stderr, "h5fd-rados: updating the index for %s: %s\n", f->name, strerror(-r));
+        fprintf(stderr, "vfd-rados: updating the index for %s: %s\n", f->name, strerror(-r));
     if (r == 0)
         index_check_split(f);
 }
@@ -459,7 +459,7 @@ static void index_update(H5FD_rados_t *f)
     if (r == 1) /* no cached fragment count for this directory yet */
         r = rindex_put(f->io, f->name, f->idx_size, f->su, f->idx_mtime);
     if (r < 0 && debug_level())
-        fprintf(stderr, "h5fd-rados: updating the index for %s: %s\n", f->name, strerror(-r));
+        fprintf(stderr, "vfd-rados: updating the index for %s: %s\n", f->name, strerror(-r));
     if (r == 0)
         index_check_split(f);
 }
@@ -705,7 +705,7 @@ static int  par_all_ok(H5FD_rados_t *f, int ok) { (void)f; return ok; }
 static herr_t H5FD__rados_term(void)
 {
     if (debug_level())
-        fprintf(stderr, "h5fd-rados: terminate (connections: %s)\n", conns ? "yes" : "none");
+        fprintf(stderr, "vfd-rados: terminate (connections: %s)\n", conns ? "yes" : "none");
     shutdown_all();
     H5FD_RADOS_g = H5I_INVALID_HID;
     return 0;
@@ -763,7 +763,7 @@ static int open_meta(H5FD_rados_t *f, unsigned flags, uint64_t *sizep)
         exists = 0; /* a stray object of the same name: overwrite it */
     else {
         ERR(H5E_CANTOPENFILE, "%s/%s: %s", f->fa.pool, f->oid0,
-            r == -ENODATA ? "object exists but is not an h5fd-rados file" : strerror(-r));
+            r == -ENODATA ? "object exists but is not an vfd-rados file" : strerror(-r));
         return -1;
     }
     if (exists && read_u64_xattr(f->io, f->oid0, XATTR_SU, &su) == 0 && su > 0)
@@ -882,7 +882,7 @@ static H5FD_t *H5FD__rados_open(const char *name, unsigned flags, hid_t fapl_id,
     pthread_mutex_unlock(&conns_lock);
 
     if (debug_level())
-        fprintf(stderr, "h5fd-rados: open %s/%s size=%" PRIu64 " su=%" PRIu64 " %s%s\n", f->fa.pool,
+        fprintf(stderr, "vfd-rados: open %s/%s size=%" PRIu64 " su=%" PRIu64 " %s%s\n", f->fa.pool,
                 f->name, size, f->su, f->rdwr ? "rw" : "ro", f->par ? " parallel" : "");
     return (H5FD_t *)f;
 
@@ -949,7 +949,7 @@ static void detach_all(void)
         if (files[i]->detached)
             continue;
         if (file_release(files[i]) < 0)
-            fprintf(stderr, "h5fd-rados: flushing %s at exit failed\n", files[i]->name);
+            fprintf(stderr, "vfd-rados: flushing %s at exit failed\n", files[i]->name);
         files[i]->detached = 1;
     }
 }
@@ -984,7 +984,7 @@ static herr_t H5FD__rados_close(H5FD_t *_file)
 #endif
     if (debug_level())
         fprintf(stderr,
-                "h5fd-rados: close %s size=%" PRIu64 " reads: %" PRIu64 " calls %" PRIu64 " ops %" PRIu64
+                "vfd-rados: close %s size=%" PRIu64 " reads: %" PRIu64 " calls %" PRIu64 " ops %" PRIu64
                 " bytes; writes: %" PRIu64 " calls %" PRIu64 " ops %" PRIu64 " bytes; vector %" PRIu64
                 " selection %" PRIu64 "\n",
                 f->name, (uint64_t)f->eof, f->ncalls_read, f->nread_ops, f->nread_bytes, f->ncalls_write,
@@ -1276,7 +1276,7 @@ static herr_t rados_selection(H5FD_rados_t *f, int is_read, H5FD_mem_t type, siz
         for (size_t k = 0; k < nf; k++)
             total += fs[k].len;
         if (debug_level() > 1)
-            fprintf(stderr, "h5fd-rados: %s sel %zu/%zu elsz=%zu off=%" PRIu64 " nf=%zu f0=%" PRIu64 "+%zu total=%zu\n",
+            fprintf(stderr, "vfd-rados: %s sel %zu/%zu elsz=%zu off=%" PRIu64 " nf=%zu f0=%" PRIu64 "+%zu total=%zu\n",
                     is_read ? "read" : "write", i, count, elsz, (uint64_t)offsets[i], nf,
                     nf ? (uint64_t)fs[0].off : 0, nf ? fs[0].len : 0, total);
         if (get_seqs(mem_spaces[i], elsz, total, &st[i].mseq, &st[i].nm) < 0) {
@@ -1534,7 +1534,7 @@ static herr_t H5FD__rados_delete(const char *name, hid_t fapl_id)
         ret = -1;
     }
     if (f.fa.index && (r = rindex_del(f.io, obj)) < 0 && debug_level())
-        fprintf(stderr, "h5fd-rados: removing %s from %s: %s\n", obj, "h5rados index", strerror(-r));
+        fprintf(stderr, "vfd-rados: removing %s from %s: %s\n", obj, "h5rados index", strerror(-r));
 out:
     free(f.oid0);
     rados_ioctx_destroy(f.io);

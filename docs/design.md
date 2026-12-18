@@ -1,6 +1,6 @@
-# h5fd-rados: design and on-RADOS format
+# vfd-rados: design and on-RADOS format
 
-This document describes how h5fd-rados stores files in RADOS, precisely
+This document describes how vfd-rados stores files in RADOS, precisely
 enough for another program to read and write the same files. The
 `h5rados` tool and the driver share this format; any other implementation
 should too.

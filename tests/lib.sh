@@ -15,7 +15,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BUILD=$(cd "${BUILD:-$ROOT/build}" && pwd)
 : "${CEPH_CONF:?set CEPH_CONF to the ceph.conf of the test cluster}"
 export CEPH_CONF
-for b in h5rados h5file h5rados_test libh5fd_rados.so; do
+for b in h5rados h5file h5rados_test libhdf5_vfd_rados.so; do
     [ -e "$BUILD/$b" ] || { echo "$BUILD/$b missing: build first (or set BUILD)" >&2; exit 2; }
 done
 POOL=${H5RADOS_TEST_POOL:-h5rados-test}

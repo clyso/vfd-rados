@@ -1,4 +1,4 @@
-# Contributing to h5fd-rados
+# Contributing to vfd-rados
 
 Thanks for helping. Bug reports, test results from real clusters and pull
 requests are all welcome.

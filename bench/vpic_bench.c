@@ -11,8 +11,8 @@
  *   vol   HDF5 RADOS VOL connector (HDFGroup/vol-rados), one shared object
  *         namespace; datasets chunked at the per-rank slice (no read-modify-
  *         write). Needs a binary built with -DWITH_VOL_RADOS.
- *   vfd   h5fd-rados VFD, one file per rank (HDF5_DRIVER_CONFIG gives pool).
- *   vfdsh h5fd-rados VFD in parallel mode (mpi=1), one shared file.
+ *   vfd   vfd-rados VFD, one file per rank (HDF5_DRIVER_CONFIG gives pool).
+ *   vfdsh vfd-rados VFD in parallel mode (mpi=1), one shared file.
  *   mpio  HDF5 MPI-IO driver, one shared file (local path).
  *   fpp   HDF5 sec2 driver, one file per rank (local path).
  *

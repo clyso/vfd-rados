@@ -1,5 +1,5 @@
 /*
- * h5rados: list and manage files stored by h5fd-rados (and the GDAL
+ * h5rados: list and manage files stored by vfd-rados (and the GDAL
  * /vsirados/ prototype, which uses the same layout) in a RADOS pool.
  *
  * Copyright (c) 2026 Clyso Technologies Inc.
@@ -366,7 +366,7 @@ static int cmd_stat(int argc, char **argv)
         uint64_t    size, su;
         int         r = file_meta(name, &size, &su);
         if (r < 0) {
-            fprintf(stderr, "h5rados: %s: %s\n", name, r == -EINVAL ? "not an h5fd-rados file" : strerror(-r));
+            fprintf(stderr, "h5rados: %s: %s\n", name, r == -EINVAL ? "not an vfd-rados file" : strerror(-r));
             ret = 1;
             continue;
         }
@@ -596,7 +596,7 @@ static int remove_file(const char *name, int force)
     uint64_t size, su;
     int      r = file_meta(name, &size, &su);
     if (r < 0) {
-        fprintf(stderr, "h5rados: %s: %s\n", name, r == -EINVAL ? "not an h5fd-rados file" : strerror(-r));
+        fprintf(stderr, "h5rados: %s: %s\n", name, r == -EINVAL ? "not an vfd-rados file" : strerror(-r));
         return -1;
     }
     char oid[1024];

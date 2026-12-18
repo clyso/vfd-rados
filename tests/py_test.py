@@ -1,4 +1,4 @@
-"""h5py (and, if installed, xarray) through h5fd-rados.
+"""h5py (and, if installed, xarray) through vfd-rados.
 
 Copyright (c) 2026 Clyso Technologies Inc.
 SPDX-License-Identifier: Apache-2.0
