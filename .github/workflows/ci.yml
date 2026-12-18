@@ -36,8 +36,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Ceph 19 (squid), matching Ubuntu 24.04's librados: a Ceph 20+ cluster
+      # makes its admin key in a format the squid client cannot read.
       - name: Start a single-node Ceph cluster
-        run: docker run -d --name ceph --net=host -e CEPH_RGW=false ghcr.io/clyso/ceph-test:v20
+        run: docker run -d --name ceph --net=host -e CEPH_RGW=false ghcr.io/clyso/ceph-test:v19
 
       - name: Install packages
         run: |
