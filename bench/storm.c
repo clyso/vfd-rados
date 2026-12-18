@@ -4,6 +4,7 @@
  * does. Reports files/s across all ranks.
  *
  * Copyright (c) 2026 Clyso Technologies Inc.
+ * SPDX-License-Identifier: Apache-2.0
  *
  *   mpirun -n R storm PREFIX K
  * Driver config from HDF5_DRIVER_CONFIG (e.g. "pool=h5,index=0").

@@ -3,6 +3,7 @@
  * comparing HDF5 storage back ends under MPI.
  *
  * Copyright (c) 2026 Clyso Technologies Inc.
+ * SPDX-License-Identifier: Apache-2.0
  *
  *   mpirun -n R vpic_bench MODE NAME [particles_per_rank] [meta_datasets]
  *

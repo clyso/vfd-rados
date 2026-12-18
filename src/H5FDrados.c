@@ -2,6 +2,7 @@
  * H5FDrados: an HDF5 virtual file driver that stores an HDF5 file in RADOS.
  *
  * Copyright (c) 2026 Clyso Technologies Inc.
+ * SPDX-License-Identifier: Apache-2.0
  *
  * Layout: the file's byte space is cut into fixed-size stripes, one RADOS
  * object each, named "<name>.<16 hex digits of the stripe index>". Stripe 0

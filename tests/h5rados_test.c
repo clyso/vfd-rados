@@ -4,6 +4,7 @@
  * process, delete.
  *
  * Copyright (c) 2026 Clyso Technologies Inc.
+ * SPDX-License-Identifier: Apache-2.0
  *
  * usage: h5rados_test [name] [rows]   (pool etc. from HDF5_DRIVER_CONFIG/env)
  */

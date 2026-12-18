@@ -1,0 +1,8 @@
+h5fd-rados
+Copyright (c) 2026 Clyso Technologies Inc.
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+HDF5 is a trademark of The HDF Group. Ceph and other names are trademarks of
+their respective owners. h5fd-rados is an independent project, not endorsed
+by The HDF Group or the Ceph project.

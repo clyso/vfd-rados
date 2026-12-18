@@ -3,6 +3,7 @@
  * index per directory, split into fragments as it grows.
  *
  * Copyright (c) 2026 Clyso Technologies Inc.
+ * SPDX-License-Identifier: Apache-2.0
  *
  * Directory D (the part of a file name before its last '/', "" at the top)
  * has fragments
