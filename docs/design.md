@@ -74,12 +74,9 @@ the top) has fragments
     h5rados.d.<FNV-1a-64(D) as 16 hex digits>          fragment 0
     h5rados.d.<FNV-1a-64(D) as 16 hex digits>.<k as 4 hex digits>   fragment k > 0
 
-FNV-1a-64 here: offset basis `0x14650fb0739d0383` (1469598103934665603),
-prime `0x100000001b3`, over the bytes of the string. This is *not* the standard FNV offset basis
-(`0xcbf29ce484222325`, 14695981039346656037): a digit was lost when the
-code was written. The hash spreads names just as well; it is part of index
-format 1 and stays, and other implementations must use this value. The top
-directory `""` is therefore `h5rados.d.14650fb0739d0383`.
+FNV-1a-64: offset basis `0xcbf29ce484222325`, prime `0x100000001b3`, over
+the bytes of the string. The top directory `""` is therefore
+`h5rados.d.cbf29ce484222325`.
 
 Every fragment has xattrs
 

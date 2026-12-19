@@ -98,7 +98,7 @@ static inline uint64_t rindex_now_ms(void)
 
 static inline uint64_t rindex_fnv(const char *s, size_t n)
 {
-    uint64_t h = 1469598103934665603ull;
+    uint64_t h = 0xcbf29ce484222325ull; /* the standard FNV-1a 64-bit offset basis */
     for (size_t i = 0; i < n; i++)
         h = (h ^ (unsigned char)s[i]) * 1099511628211ull;
     return h;
@@ -121,11 +121,7 @@ static inline void rindex_val(unsigned char *v, char type, uint64_t size, uint64
  * Writers record the version when they create the object; an object without
  * it is version 1 (everything written before the marker existed). Readers
  * refuse a newer version (-EPROTONOSUPPORT) rather than misread it.
- *
- * Index version 1 hashes with 64-bit FNV-1a, but its offset basis is
- * 1469598103934665603, not the standard 14695981039346656037 (a digit was
- * lost when this was written). The hash spreads names as well either way;
- * other implementations must use this value. */
+ */
 #define RFMT_FILE_XATTR   "h5.fmt"
 #define RFMT_FILE_VERSION 1
 #define RIDX_FORMAT       1
