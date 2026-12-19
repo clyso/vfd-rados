@@ -60,9 +60,15 @@
 #define RIDX_NFRAGS      "nfrags"
 #define RIDX_PATH        "path"
 #define RIDX_SPLIT_LOCK  "h5rados.split"
+#define RIDX_SPLITTING   "splitting" /* xattr on fragment 0 while a split runs: the old count */
+#define RIDX_SPLIT_LEASE 60          /* seconds the split lock lasts unless renewed */
 #define RIDX_SPLIT_KEYS  100000
 #define RIDX_MAX_FRAGS   65536
 #define RIDX_SAMPLE      4096 /* the driver checks 1 update in this many */
+/* The longest file name (its path in the pool) the index takes: a file's
+ * stripe objects are named 17 bytes longer, which keeps them within RADOS'
+ * default osd_max_object_name_len (2048). Longer names get -ENAMETOOLONG. */
+#define RIDX_NAME_MAX    2000
 
 #define RIDX_UNUSED __attribute__((unused))
 
@@ -105,7 +111,13 @@ static inline void rindex_val(unsigned char *v, char type, uint64_t size, uint64
     rindex_le64(v + 17, mtime_ms);
 }
 
-/* "a/b/c.h5" -> dir "a/b", base "c.h5"; "c.h5" -> dir "", base "c.h5" */
+static inline int rindex_name_ok(const char *name)
+{
+    return strlen(name) <= RIDX_NAME_MAX;
+}
+
+/* "a/b/c.h5" -> dir "a/b", base "c.h5"; "c.h5" -> dir "", base "c.h5".
+ * NULL if dir does not fit in dirlen bytes (never truncated). */
 static inline const char *rindex_split(const char *name, char *dir, size_t dirlen)
 {
     const char *slash = strrchr(name, '/');
@@ -113,8 +125,22 @@ static inline const char *rindex_split(const char *name, char *dir, size_t dirle
         dir[0] = '\0';
         return name;
     }
-    snprintf(dir, dirlen, "%.*s", (int)(slash - name), name);
+    if ((size_t)(slash - name) >= dirlen)
+        return NULL;
+    memcpy(dir, name, (size_t)(slash - name));
+    dir[slash - name] = '\0';
     return slash + 1;
+}
+
+/* Page cursor: the last key seen. A key that does not fit (never written by
+ * this code) would make paging loop on it, so it is an error instead. */
+static inline int rindex_set_after(char *after, const char *key, size_t klen)
+{
+    if (klen > RIDX_NAME_MAX)
+        return -ENAMETOOLONG;
+    memcpy(after, key, klen);
+    after[klen] = '\0';
+    return 0;
 }
 
 static inline void rindex_frag_oid(const char *dir, uint64_t k, char *buf)
@@ -264,6 +290,8 @@ static inline int rindex_apply(rados_ioctx_t io, const char *dir, const char *ba
  * "a" in "", "b" in "a", "c" in "a/b"). Once per directory per process. */
 static inline int rindex_ensure_dirs(rados_ioctx_t io, const char *dir)
 {
+    if (!rindex_name_ok(dir))
+        return -ENAMETOOLONG;
     if (!dir[0])
         return 0;
     uint64_t key = rindex_cache_key(io, dir);
@@ -274,9 +302,11 @@ static inline int rindex_ensure_dirs(rados_ioctx_t io, const char *dir)
     if (known)
         return 0;
 
-    char          parent[1024];
+    char          parent[RIDX_NAME_MAX + 1];
     const char   *base = rindex_split(dir, parent, sizeof parent);
-    int           r    = rindex_ensure_dirs(io, parent);
+    if (!base)
+        return -ENAMETOOLONG;
+    int r = rindex_ensure_dirs(io, parent);
     unsigned char v[RIDX_VAL_LEN];
     rindex_val(v, 'd', 0, 0, 0);
     if (r == 0)
@@ -297,7 +327,9 @@ static inline int rindex_ensure_dirs(rados_ioctx_t io, const char *dir)
 static inline RIDX_UNUSED int rindex_put(rados_ioctx_t io, const char *name, uint64_t size, uint64_t su,
                                          uint64_t mtime_ms)
 {
-    char          dir[1024];
+    if (!rindex_name_ok(name))
+        return -ENAMETOOLONG;
+    char          dir[RIDX_NAME_MAX + 1];
     const char   *base = rindex_split(name, dir, sizeof dir);
     unsigned char v[RIDX_VAL_LEN];
     int           r = rindex_ensure_dirs(io, dir);
@@ -310,7 +342,9 @@ static inline RIDX_UNUSED int rindex_put(rados_ioctx_t io, const char *name, uin
 /* Drop a file's entry (a missing entry or directory is not an error). */
 static inline RIDX_UNUSED int rindex_del(rados_ioctx_t io, const char *name)
 {
-    char        dir[1024];
+    if (!rindex_name_ok(name))
+        return -ENAMETOOLONG;
+    char        dir[RIDX_NAME_MAX + 1];
     const char *base = rindex_split(name, dir, sizeof dir);
     return rindex_apply(io, dir, base, NULL);
 }
@@ -322,7 +356,9 @@ static inline RIDX_UNUSED int rindex_del(rados_ioctx_t io, const char *name)
 static inline RIDX_UNUSED int rindex_put_aio(rados_ioctx_t io, const char *name, uint64_t size, uint64_t su,
                                              uint64_t mtime_ms, rados_write_op_t *op, rados_completion_t *c)
 {
-    char        dir[1024];
+    if (!rindex_name_ok(name))
+        return -ENAMETOOLONG;
+    char        dir[RIDX_NAME_MAX + 1];
     const char *base = rindex_split(name, dir, sizeof dir);
     uint64_t    n    = rindex_cache_get(rindex_cache_key(io, dir));
     if (!n || rindex_ensure_dirs(io, dir) < 0)
@@ -352,7 +388,7 @@ static inline RIDX_UNUSED int rindex_put_aio(rados_ioctx_t io, const char *name,
 /* One fragment of a directory, read a page at a time. */
 typedef struct {
     char           oid[RIDX_OIDLEN];
-    char           after[1024];
+    char           after[RIDX_NAME_MAX + 1];
     char         **keys;
     unsigned char *vals; /* RIDX_VAL_LEN each */
     int            n, pos, done;
@@ -392,13 +428,17 @@ static inline int rindex_fr_fill(rados_ioctx_t io, rindex_frag_rd_t *f)
     f->vals = calloc(1000, RIDX_VAL_LEN);
     char  *key, *val;
     size_t klen, vlen;
+    r = 0;
     while (f->n < 1000 && rados_omap_get_next2(it, &key, &val, &klen, &vlen) == 0 && key) {
+        if ((r = rindex_set_after(f->after, key, klen)) < 0)
+            break;
         f->keys[f->n] = strndup(key, klen);
         memcpy(f->vals + (size_t)f->n * RIDX_VAL_LEN, val, vlen < RIDX_VAL_LEN ? vlen : RIDX_VAL_LEN);
-        snprintf(f->after, sizeof f->after, "%s", f->keys[f->n]);
         f->n++;
     }
     rados_omap_get_end(it);
+    if (r < 0)
+        return r;
     if (!more || f->n == 0)
         f->done = 1;
     return 0;
@@ -412,6 +452,8 @@ typedef int (*rindex_visit_fn)(const char *path, const unsigned char *val, void 
  * that value, > 0 stops it with 0. -ENOENT if dir has no index. */
 static inline RIDX_UNUSED int rindex_walk(rados_ioctx_t io, const char *dir, rindex_visit_fn fn, void *ctx)
 {
+    if (!rindex_name_ok(dir))
+        return -ENAMETOOLONG;
     uint64_t n = 0;
     int      r = rindex_read_nfrags(io, dir, &n);
     if (r < 0)
@@ -432,7 +474,7 @@ static inline RIDX_UNUSED int rindex_walk(rados_ioctx_t io, const char *dir, rin
         }
         if (best < 0)
             break;
-        char path[2048];
+        char path[RIDX_NAME_MAX + 1];
         char *key = fr[best].keys[fr[best].pos];
         snprintf(path, sizeof path, "%s%s%s", dir, dir[0] ? "/" : "", key);
         unsigned char val[RIDX_VAL_LEN];
@@ -460,7 +502,9 @@ out:
 /* An entry's index value; during a split it may still be in the old fragment. */
 static inline RIDX_UNUSED int rindex_lookup(rados_ioctx_t io, const char *name, unsigned char *out)
 {
-    char        dir[1024];
+    if (!rindex_name_ok(name))
+        return -ENAMETOOLONG;
+    char        dir[RIDX_NAME_MAX + 1];
     const char *base = rindex_split(name, dir, sizeof dir);
     uint64_t    n    = 0;
     int         r    = rindex_read_nfrags(io, dir, &n);
@@ -496,6 +540,8 @@ static inline RIDX_UNUSED int rindex_lookup(rados_ioctx_t io, const char *name, 
  * fragments. The caller checks that it is empty. */
 static inline RIDX_UNUSED int rindex_rmdir(rados_ioctx_t io, const char *dir)
 {
+    if (!rindex_name_ok(dir))
+        return -ENAMETOOLONG;
     uint64_t n = 0;
     int      r = rindex_read_nfrags(io, dir, &n);
     if (r < 0)
@@ -522,7 +568,7 @@ static inline RIDX_UNUSED int rindex_rmdir(rados_ioctx_t io, const char *dir)
 /* Number of keys in one fragment, counting no further than limit+1. */
 static inline long rindex_count_keys(rados_ioctx_t io, const char *oid, long limit)
 {
-    char after[1024] = "";
+    char after[RIDX_NAME_MAX + 1] = "";
     long n           = 0;
     for (;;) {
         rados_omap_iter_t it;
@@ -538,10 +584,13 @@ static inline long rindex_count_keys(rados_ioctx_t io, const char *oid, long lim
         size_t klen;
         int    got = 0;
         while (rados_omap_get_next2(it, &key, NULL, &klen, NULL) == 0 && key) {
-            snprintf(after, sizeof after, "%.*s", (int)klen, key);
+            if ((r = rindex_set_after(after, key, klen)) < 0)
+                break;
             got++;
         }
         rados_omap_get_end(it);
+        if (r < 0)
+            return r;
         n += got;
         if (!more || !got || n > limit)
             return n;
@@ -586,7 +635,7 @@ static inline int rindex_unghost(rados_ioctx_t io, const char *dir, const char *
     for (size_t i = 0; i < n; i++) {
         if (vals[i][0] != 'f')
             continue;
-        char oid[2200];
+        char oid[RIDX_NAME_MAX + 32];
         snprintf(oid, sizeof oid, "%s%s%s.0000000000000000", dir, dir[0] ? "/" : "", keys[i]);
         rados_aio_create_completion2(NULL, NULL, &c[i]);
         if (rados_aio_stat(io, oid, c[i], &psize, &pm) < 0) {
@@ -616,23 +665,83 @@ static inline int rindex_unghost(rados_ioctx_t io, const char *dir, const char *
     return ret;
 }
 
-/* Double the directory's fragments. Returns 1 if split, 0 if someone else is
- * splitting it (or it is at the limit), -errno on error. */
+/* The split lock is a lease: it expires RIDX_SPLIT_LEASE seconds after it was
+ * last taken or renewed, so a splitter that dies does not block the
+ * directory for good. A splitter renews it as it goes, and stops (-ENOLCK)
+ * if it lost it. */
+typedef struct {
+    rados_ioctx_t  io;
+    const char    *oid0, *cookie;
+    struct timeval dur;
+    uint64_t       renewed_ms;
+} rindex_lease_t;
+
+static inline long rindex_split_lease(void)
+{
+    const char *e = getenv("H5RADOS_SPLIT_LEASE"); /* for tests */
+    long        v = e ? atol(e) : 0;
+    return v > 0 ? v : RIDX_SPLIT_LEASE;
+}
+
+static inline int rindex_lease_keep(rindex_lease_t *l)
+{
+    uint64_t now = rindex_now_ms();
+    if (now - l->renewed_ms < (uint64_t)l->dur.tv_sec * 1000 / 3)
+        return 0;
+    if (rados_lock_exclusive(l->io, l->oid0, RIDX_SPLIT_LOCK, l->cookie, "h5rados split", &l->dur,
+                             LIBRADOS_LOCK_FLAG_MUST_RENEW) < 0)
+        return -ENOLCK;
+    l->renewed_ms = now;
+    return 0;
+}
+
+/* Is a split of dir unfinished (its splitter died)? The next split resumes it. */
+static inline RIDX_UNUSED int rindex_split_pending(rados_ioctx_t io, const char *dir)
+{
+    char          oid0[RIDX_OIDLEN];
+    unsigned char b[8];
+    rindex_frag_oid(dir, 0, oid0);
+    return rados_getxattr(io, oid0, RIDX_SPLITTING, (char *)b, sizeof b) == 8;
+}
+
+/* Double the directory's fragments, or finish a split someone else left
+ * unfinished. Fragment 0 carries RIDX_SPLITTING (the old count) from before
+ * the first change until the last, and every step can be redone, so a
+ * resumed split simply runs them all again for that count. Returns 1 if
+ * split, 0 if someone else is splitting it (or it is at the limit), -errno
+ * on error. */
 static inline RIDX_UNUSED int rindex_split_dir(rados_ioctx_t io, const char *dir)
 {
     char oid0[RIDX_OIDLEN], cookie[64];
     rindex_frag_oid(dir, 0, oid0);
     snprintf(cookie, sizeof cookie, "%ld-%p", (long)getpid(), (void *)&cookie);
-    int r = rados_lock_exclusive(io, oid0, RIDX_SPLIT_LOCK, cookie, "h5rados split", NULL, 0);
+    rindex_lease_t lease = {io, oid0, cookie, {rindex_split_lease(), 0}, rindex_now_ms()};
+    int            r     = rados_lock_exclusive(io, oid0, RIDX_SPLIT_LOCK, cookie, "h5rados split", &lease.dur, 0);
     if (r == -EBUSY || r == -EEXIST)
         return 0;
     if (r < 0)
         return r;
 
-    uint64_t n = 0;
-    if ((r = rindex_read_nfrags(io, dir, &n)) < 0 || n == 0 || n * 2 > RIDX_MAX_FRAGS) {
+    uint64_t      n = 0, m = 0;
+    unsigned char mb[8];
+    if ((r = rindex_read_nfrags(io, dir, &n)) < 0 || n == 0) {
         rados_unlock(io, oid0, RIDX_SPLIT_LOCK, cookie);
-        return r < 0 ? r : 0;
+        return r;
+    }
+    if (rados_getxattr(io, oid0, RIDX_SPLITTING, (char *)mb, sizeof mb) == 8)
+        m = rindex_get_le64(mb);
+    if (m && (n == m || n == 2 * m))
+        n = m; /* resume the split from m fragments */
+    else if (n * 2 > RIDX_MAX_FRAGS) {
+        rados_unlock(io, oid0, RIDX_SPLIT_LOCK, cookie);
+        return 0;
+    }
+    else {
+        rindex_le64(mb, n);
+        if ((r = rados_setxattr(io, oid0, RIDX_SPLITTING, (const char *)mb, 8)) < 0) {
+            rados_unlock(io, oid0, RIDX_SPLIT_LOCK, cookie);
+            return r;
+        }
     }
     uint64_t      n2 = n * 2;
     unsigned char nb[8];
@@ -640,7 +749,7 @@ static inline RIDX_UNUSED int rindex_split_dir(rados_ioctx_t io, const char *dir
     char oid[RIDX_OIDLEN];
 
     /* 1: the new fragments, already at the new count */
-    for (uint64_t k = n; k < n2 && r >= 0; k++) {
+    for (uint64_t k = n; k < n2 && r >= 0 && (r = rindex_lease_keep(&lease)) == 0; k++) {
         rindex_frag_oid(dir, k, oid);
         rados_write_op_t op = rados_create_write_op();
         rados_write_op_create(op, LIBRADOS_CREATE_IDEMPOTENT, NULL);
@@ -650,7 +759,7 @@ static inline RIDX_UNUSED int rindex_split_dir(rados_ioctx_t io, const char *dir
         rados_release_write_op(op);
     }
     /* 2: the new count on the old fragments, fragment 0 first */
-    for (uint64_t k = 0; k < n && r >= 0; k++) {
+    for (uint64_t k = 0; k < n && r >= 0 && (r = rindex_lease_keep(&lease)) == 0; k++) {
         rindex_frag_oid(dir, k, oid);
         r = rados_setxattr(io, oid, RIDX_NFRAGS, (const char *)nb, 8);
         if (r == -ENOENT)
@@ -660,10 +769,12 @@ static inline RIDX_UNUSED int rindex_split_dir(rados_ioctx_t io, const char *dir
 
     /* 3: move what now hashes to fragment k+n: copy, then remove */
     for (uint64_t k = 0; k < n && r >= 0; k++) {
-        char from[RIDX_OIDLEN], to[RIDX_OIDLEN], after[1024] = "";
+        char from[RIDX_OIDLEN], to[RIDX_OIDLEN], after[RIDX_NAME_MAX + 1] = "";
         rindex_frag_oid(dir, k, from);
         rindex_frag_oid(dir, k + n, to);
         for (;;) {
+            if ((r = rindex_lease_keep(&lease)) < 0)
+                break;
             rados_omap_iter_t it;
             int               rval = 0;
             unsigned char     more = 0;
@@ -684,8 +795,9 @@ static inline RIDX_UNUSED int rindex_split_dir(rados_ioctx_t io, const char *dir
             char  *key, *val;
             size_t klen, vlen;
             while (rados_omap_get_next2(it, &key, &val, &klen, &vlen) == 0 && key) {
+                if ((r = rindex_set_after(after, key, klen)) < 0)
+                    break;
                 got++;
-                snprintf(after, sizeof after, "%.*s", (int)klen, key);
                 if (rindex_fnv(key, klen) % n2 != k) {
                     keys[nmove] = strndup(key, klen);
                     vals[nmove] = malloc(vlen ? vlen : 1);
@@ -695,7 +807,7 @@ static inline RIDX_UNUSED int rindex_split_dir(rados_ioctx_t io, const char *dir
                 }
             }
             rados_omap_get_end(it);
-            if (nmove) {
+            if (nmove && r >= 0) {
                 r = rindex_copy_absent(io, to, keys, vals, lens, nmove);
                 if (r >= 0)
                     r = rindex_unghost(io, dir, to, keys, vals, lens, nmove);
@@ -706,15 +818,19 @@ static inline RIDX_UNUSED int rindex_split_dir(rados_ioctx_t io, const char *dir
                     r = rados_write_op_operate(op, io, from, NULL, 0);
                     rados_release_write_op(op);
                 }
-                for (size_t i = 0; i < nmove; i++) {
-                    free(keys[i]);
-                    free(vals[i]);
-                }
             }
+            for (size_t i = 0; i < nmove; i++) {
+                free(keys[i]);
+                free(vals[i]);
+            }
+            if (getenv("H5RADOS_TEST_SPLIT_CRASH")) /* tests: die mid-split, lock held */
+                _exit(99);
             if (r < 0 || !more || !got)
                 break;
         }
     }
+    if (r >= 0)
+        r = rados_rmxattr(io, oid0, RIDX_SPLITTING);
     rados_unlock(io, oid0, RIDX_SPLIT_LOCK, cookie);
     return r < 0 ? r : 1;
 }
@@ -722,7 +838,9 @@ static inline RIDX_UNUSED int rindex_split_dir(rados_ioctx_t io, const char *dir
 /* Split name's directory while the fragment name lands in is over limit. */
 static inline RIDX_UNUSED int rindex_maybe_split(rados_ioctx_t io, const char *name, long limit)
 {
-    char        dir[1024];
+    if (!rindex_name_ok(name))
+        return -ENAMETOOLONG;
+    char        dir[RIDX_NAME_MAX + 1];
     const char *base = rindex_split(name, dir, sizeof dir);
     for (int i = 0; i < 16; i++) {
         uint64_t n = 0;

@@ -845,6 +845,10 @@ static H5FD_t *H5FD__rados_open(const char *name, unsigned flags, hid_t fapl_id,
         ERR(H5E_BADVALUE, "no object name in '%s'", name);
         goto fail;
     }
+    if (!rindex_name_ok(obj)) {
+        ERR(H5E_BADVALUE, "file name longer than %d bytes: '%.40s...'", RIDX_NAME_MAX, obj);
+        goto fail;
+    }
     f->name   = strdup(obj);
     f->oidlen = strlen(obj) + 18;
     f->oid0   = malloc(f->oidlen);
@@ -1527,8 +1531,8 @@ static herr_t H5FD__rados_delete(const char *name, hid_t fapl_id)
     }
 #endif
     const char *obj = split_name(name, &f.fa);
-    if (!*obj) {
-        ERR(H5E_BADVALUE, "no object name in '%s'", name);
+    if (!*obj || !rindex_name_ok(obj)) {
+        ERR(H5E_BADVALUE, *obj ? "file name too long: '%.40s...'" : "no object name in '%s'", *obj ? obj : name);
         ret = -1;
         goto done;
     }

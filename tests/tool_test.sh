@@ -1,7 +1,8 @@
 #!/bin/bash
 # The file index and the h5rados tool, end to end: listing, stat, get/put,
 # locks, delete through the driver, losing and rebuilding the index,
-# presized directories, check and reshard.
+# presized directories, check and reshard, a split that dies midway,
+# long names.
 #
 # Copyright (c) 2026 Clyso Technologies Inc.
 # SPDX-License-Identifier: Apache-2.0
@@ -78,4 +79,28 @@ expect "reshard -t 2" 0 "$(rc $T reshard -t 2)"
 expect "still 40 files" 40 "$($T ls many | wc -l | tr -d ' ')"
 expect "check after reshard" 0 "$(rc $T check)"
 expect "stat after reshard finds the entry" 1 "$($T stat many/f7.h5 | grep -v STALE | grep -c 'index: size')"
+
+echo "## a splitter that dies: its lock expires, the split resumes"
+for i in $(seq 1 60); do $F write "crash/f$i.h5" 1 || fail "write crash/f$i.h5"; done
+expect "split dies midway" 99 "$(H5RADOS_SPLIT_LEASE=3 H5RADOS_TEST_SPLIT_CRASH=1 rc $T reshard -t 10)"
+expect "check reports the unfinished split" 1 \
+    "$($T check 2>&1 >/dev/null | grep -c '^unfinished split: crash/')"
+expect "all 60 files still listed mid-split" 60 "$($T ls crash | wc -l | tr -d ' ')"
+expect "lookup mid-split" 1 "$($T stat crash/f33.h5 | grep -v STALE | grep -c 'index: size')"
+sleep 4
+expect "reshard after the lease ran out" 0 "$(rc $T reshard -t 10)"
+expect "check after the resumed split" 0 "$(rc $T check)"
+expect "still 60 files" 60 "$($T ls crash | wc -l | tr -d ' ')"
+
+echo "## long names"
+long=$(printf 'n%.0s' $(seq 1 1500))
+expect "a 1500-byte name works" 0 "$(rc $F write "dl/$long.h5" 1)"
+expect "and is listed" "dl/$long.h5" "$($T ls dl)"
+toolong=$(printf 'n%.0s' $(seq 1 2001))
+expect "a name over 2000 bytes is refused" 1 "$(rc $F write "dl/$toolong.h5" 1)"
+expect "by h5rados too" 2 "$(rc $T stat "dl/$toolong.h5")"
+longdir=$(printf 'd%.0s' $(seq 1 1100))
+expect "a 1100-byte directory path works" 0 "$(rc $F write "$longdir/x.h5" 1)"
+expect "and its file is listed under it" "$longdir/x.h5" "$($T ls "$longdir")"
+expect "check with long names" 0 "$(rc $T check)"
 finish

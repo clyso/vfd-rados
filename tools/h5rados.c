@@ -47,10 +47,21 @@ static rados_t       cluster;
 static rados_ioctx_t io;
 static char          pool[256], nspace[256];
 
+/* exit() with librados' threads still running can crash in its static
+ * destructors: shut it down first. */
+static void quit(int code)
+{
+    if (io)
+        rados_ioctx_destroy(io);
+    if (cluster)
+        rados_shutdown(cluster);
+    exit(code);
+}
+
 static void die(const char *what, int r)
 {
     fprintf(stderr, "h5rados: %s: %s\n", what, strerror(-r));
-    exit(1);
+    quit(1);
 }
 
 static const char *norm(const char *name)
@@ -59,12 +70,16 @@ static const char *norm(const char *name)
         const char *p = name + 8, *slash = strchr(p, '/');
         if (slash && slash != p) {
             fprintf(stderr, "h5rados: give the pool with -p, not in %s\n", name);
-            exit(2);
+            quit(2);
         }
         name = p;
     }
     while (*name == '/')
         name++;
+    if (!rindex_name_ok(name)) {
+        fprintf(stderr, "h5rados: name longer than %d bytes: %.40s...\n", RIDX_NAME_MAX, name);
+        quit(2);
+    }
     return name;
 }
 
@@ -95,7 +110,7 @@ static int set_u64(const char *oid, const char *key, uint64_t v)
 /* A file's truth: stripe 0's xattrs. */
 static int file_meta(const char *name, uint64_t *size, uint64_t *su)
 {
-    char oid[1024];
+    char oid[RIDX_NAME_MAX + 32];
     stripe_oid(oid, sizeof oid, name, 0);
     int r = get_u64(oid, XATTR_SIZE, size);
     if (r < 0)
@@ -185,7 +200,7 @@ static int cmd_ls(int argc, char **argv)
         else
             return 2;
     }
-    char path[1024];
+    char path[RIDX_NAME_MAX + 1];
     snprintf(path, sizeof path, "%s", optind < argc ? norm(argv[optind]) : "");
     while (path[0] && path[strlen(path) - 1] == '/')
         path[strlen(path) - 1] = '\0';
@@ -232,7 +247,7 @@ static int cmd_stat(int argc, char **argv)
             continue;
         }
         uint64_t nstr = (size + su - 1) / su, present = 0, bytes = 0;
-        char     oid[1024];
+        char     oid[RIDX_NAME_MAX + 32];
         for (uint64_t i = 0; i < nstr; i++) {
             uint64_t psize;
             time_t   pm;
@@ -270,7 +285,7 @@ static int cmd_stat(int argc, char **argv)
 
         /* index entry */
         unsigned char v[RIDX_VAL_LEN];
-        char          dir[1024];
+        char          dir[RIDX_NAME_MAX + 1];
         rindex_split(name, dir, sizeof dir);
         uint64_t nf = 0;
         rindex_read_nfrags(io, dir, &nf);
@@ -330,7 +345,7 @@ static int cmd_get(int argc, char **argv)
     if (ftruncate(fd, (off_t)size) < 0)
         die(argv[2], -errno);
     slot_t s[INFLIGHT] = {0};
-    char   oid[1024];
+    char   oid[RIDX_NAME_MAX + 32];
     uint64_t nstr = (size + su - 1) / su;
     for (uint64_t i = 0; i < nstr; i++) {
         slot_t *sl = &s[i % INFLIGHT];
@@ -400,7 +415,7 @@ static int cmd_put(int argc, char **argv)
     uint64_t size = (uint64_t)st.st_size;
 
     /* stripe 0 first, with size 0: a half-done upload never looks complete */
-    char oid[1024];
+    char oid[RIDX_NAME_MAX + 32];
     stripe_oid(oid, sizeof oid, name, 0);
     unsigned char    z[8], b[8];
     rados_write_op_t op = rados_create_write_op();
@@ -460,7 +475,7 @@ static int remove_file(const char *name, int force)
         fprintf(stderr, "h5rados: %s: %s\n", name, r == -EINVAL ? "not an vfd-rados file" : strerror(-r));
         return -1;
     }
-    char oid[1024];
+    char oid[RIDX_NAME_MAX + 32];
     stripe_oid(oid, sizeof oid, name, 0);
     if (!force) {
         char   tag[256], c[1024], k[1024], ad[1024];
@@ -529,14 +544,15 @@ static int reshard_dir(const char *dir, rs_ctx_t *c)
             rindex_frag_oid(dir, k, oid);
             over = rindex_count_keys(io, oid, c->limit) > c->limit;
         }
-        if (!over)
-            break;
+        if (!over && !rindex_split_pending(io, dir))
+            break; /* not too big, and no split left unfinished */
         if ((r = rindex_split_dir(io, dir)) < 0)
             return r;
         if (r == 0)
             break; /* someone else is splitting it, or at the limit */
         c->splits++;
-        fprintf(stderr, "split %s%s to %" PRIu64 " fragments\n", dir[0] ? dir : "(top)", dir[0] ? "/" : "", n * 2);
+        rindex_read_nfrags(io, dir, &n);
+        fprintf(stderr, "split %s%s to %" PRIu64 " fragments\n", dir[0] ? dir : "(top)", dir[0] ? "/" : "", n);
     }
     int r = rindex_walk(io, dir, reshard_visit, c);
     return r == -ENOENT ? 0 : r;
@@ -584,7 +600,7 @@ static int cmd_mkdir(int argc, char **argv)
         return 2;
     }
     for (; optind < argc; optind++) {
-        char dir[1024];
+        char dir[RIDX_NAME_MAX + 1];
         snprintf(dir, sizeof dir, "%s", norm(argv[optind]));
         while (dir[0] && dir[strlen(dir) - 1] == '/')
             dir[strlen(dir) - 1] = '\0';
@@ -633,7 +649,7 @@ static int is_index_oid(const char *oid)
 
 /* check: the index agrees with the files, and with its own layout */
 typedef struct {
-    long files, dirs, misplaced, dups, ghosts, stale, frags;
+    long files, dirs, misplaced, dups, ghosts, stale, frags, unfinished;
 } ck_ctx_t;
 
 static int check_dir(const char *dir, ck_ctx_t *c)
@@ -644,6 +660,11 @@ static int check_dir(const char *dir, ck_ctx_t *c)
         return r;
     if (n == 0)
         return 0;
+    if (rindex_split_pending(io, dir)) {
+        c->unfinished++;
+        fprintf(stderr, "unfinished split: %s/ (its splitter stopped; 'h5rados reshard' finishes it)\n",
+                dir[0] ? dir : "(top)");
+    }
     c->frags += (long)n;
     for (uint64_t k = 0; k < n; k++) {
         rindex_frag_rd_t f;
@@ -662,7 +683,7 @@ static int check_dir(const char *dir, ck_ctx_t *c)
                 fprintf(stderr, "misplaced: %s/%s in fragment %" PRIu64 " of %" PRIu64 "\n", dir, key, k, n);
                 continue;
             }
-            char path[2048];
+            char path[RIDX_NAME_MAX + 1];
             snprintf(path, sizeof path, "%s%s%s", dir, dir[0] ? "/" : "", key);
             if (v[0] == 'd') {
                 c->dirs++;
@@ -713,9 +734,9 @@ static int cmd_check(int argc, char **argv)
     c.dups = c.misplaced;
     long missing = inpool - (c.files - c.ghosts);
     printf("%ld files in the pool; index: %ld files, %ld dirs, %ld fragments; misplaced %ld, ghosts %ld, "
-           "stale %ld, unindexed %ld\n",
-           inpool, c.files, c.dirs, c.frags, c.misplaced, c.ghosts, c.stale, missing);
-    return c.misplaced || c.ghosts || c.stale || missing ? 1 : 0;
+           "stale %ld, unindexed %ld, unfinished splits %ld\n",
+           inpool, c.files, c.dirs, c.frags, c.misplaced, c.ghosts, c.stale, missing, c.unfinished);
+    return c.misplaced || c.ghosts || c.stale || missing || c.unfinished ? 1 : 0;
 }
 
 
@@ -748,7 +769,12 @@ static int cmd_reindex(int argc, char **argv)
         size_t len = strlen(entry);
         if (len <= sfx || strcmp(entry + len - sfx, STRIPE0_SFX))
             continue;
-        char name[1024];
+        if (len - sfx > RIDX_NAME_MAX) {
+            fprintf(stderr, "h5rados: not indexed, name longer than %d bytes: %.60s...\n", RIDX_NAME_MAX, entry);
+            bad++;
+            continue;
+        }
+        char name[RIDX_NAME_MAX + 1];
         snprintf(name, sizeof name, "%.*s", (int)(len - sfx), entry);
         uint64_t size, su;
         if (file_meta(name, &size, &su) < 0) {

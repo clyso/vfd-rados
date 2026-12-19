@@ -107,18 +107,28 @@ per bucket-index shard; Ceph warns about omap objects over 200,000 keys),
 the directory is split by doubling `nfrags`. The splitter
 
 1. takes an exclusive cls_lock `h5rados.split` on fragment 0 (others skip
-   the split if it is held);
-2. creates fragments `n..2n-1` with `nfrags = 2n`;
-3. sets `nfrags = 2n` on fragments `0..n-1`, fragment 0 first, so writers
+   the split if it is held). The lock is a 60-second lease that the
+   splitter renews as it works, and gives up the split if it cannot renew,
+   so a splitter that dies blocks splits of that directory for a minute,
+   not for good;
+2. records the old count in the xattr `splitting` on fragment 0 (if it is
+   already there, an earlier splitter stopped partway, and this one redoes
+   that split from the recorded count: every step below can be repeated);
+3. creates fragments `n..2n-1` with `nfrags = 2n`;
+4. sets `nfrags = 2n` on fragments `0..n-1`, fragment 0 first, so writers
    learn the new count at their next update;
-4. moves every entry whose hash now selects fragment `k+n` from fragment
+5. moves every entry whose hash now selects fragment `k+n` from fragment
    `k`: copy, then remove. The copy is conditional per key, in the same
    operation, on the key being absent in the destination (`omap_cmp` with
    an empty value: the OSD compares a missing key as empty), so an entry a
    writer has meanwhile written there is never overwritten. After copying,
    a copied file whose stripe 0 is gone (deleted during the move; deletes
    remove the objects before the entry) is removed again from the
-   destination, guarded on its value being still the copied one.
+   destination, guarded on its value being still the copied one;
+6. removes `splitting` and unlocks.
+
+`h5rados check` reports a directory with `splitting` set and no splitter
+working on it, and `h5rados reshard` finishes the split.
 
 A listing during a split may see an entry in two fragments and must show it
 once; it never misses one. The driver checks a sample of its updates (1 in
@@ -131,6 +141,12 @@ updates on one OSD).
 the fragments in key order, a page (1,000 keys) of each at a time, dropping
 duplicates. Memory is bounded by the number of fragments, not the size of
 the directory; `-R` descends through `d` entries.
+
+**Name length.** File names (paths in the pool) are limited to 2,000
+bytes, so that stripe objects (17 bytes longer) stay within RADOS' default
+`osd_max_object_name_len` of 2,048. The driver and `h5rados` refuse longer
+names (`ENAMETOOLONG`); `h5rados reindex` skips and reports any such
+objects it finds.
 
 ## Parallel mode
 
