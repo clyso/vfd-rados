@@ -749,18 +749,37 @@ static int open_ioctx(const H5FD_rados_fapl_t *fa, rados_ioctx_t *io)
 
 /* Find, create or truncate the file's stripe 0 (rank 0 only in parallel mode).
  * Returns 0 with the file's size, or -1. */
-static int open_meta(H5FD_rados_t *f, unsigned flags, uint64_t *sizep)
+static int lock_failed(H5FD_rados_t *f, int r)
+{
+    ERR(H5E_CANTLOCKFILE,
+        "%s is locked by another client (%s); break a stale lock with "
+        "'rados -p %s lock list %s' and 'lock break', or set HDF5_USE_FILE_LOCKING=FALSE",
+        f->name, strerror(-r), f->fa.pool, f->oid0);
+    return -1;
+}
+
+/* An open that may create or truncate takes the writer's lock first, so it
+ * cannot empty a file another client has open (HDF5 itself asks for the
+ * lock only after the open). H5FD__rados_lock then finds it held. */
+static int open_meta(H5FD_rados_t *f, unsigned flags, int lock_early, uint64_t *sizep)
 {
     uint64_t size = 0, su = 0;
     int      r, exists;
 
+    if (lock_early && (flags & (H5F_ACC_CREAT | H5F_ACC_TRUNC))) {
+        /* locking a missing object creates it, empty: read as "no file" below */
+        r = rados_lock_exclusive(f->io, f->oid0, LOCK_NAME, f->cookie, "hdf5 writer", NULL, 0);
+        if (r < 0)
+            return lock_failed(f, r);
+        f->locked = 1;
+    }
     r = read_u64_xattr(f->io, f->oid0, XATTR_SIZE, &size);
     if (r == 0)
         exists = 1;
     else if (r == -ENOENT)
         exists = 0;
-    else if (r == -ENODATA && (flags & H5F_ACC_TRUNC))
-        exists = 0; /* a stray object of the same name: overwrite it */
+    else if (r == -ENODATA && (flags & (H5F_ACC_TRUNC | H5F_ACC_CREAT)))
+        exists = 0; /* a stray object of the same name (or just our lock): overwrite it */
     else {
         ERR(H5E_CANTOPENFILE, "%s/%s: %s", f->fa.pool, f->oid0,
             r == -ENODATA ? "object exists but is not an vfd-rados file" : strerror(-r));
@@ -855,7 +874,11 @@ static H5FD_t *H5FD__rados_open(const char *name, unsigned flags, hid_t fapl_id,
     }
 #endif
     {
-        int ok = f->rank == 0 ? open_meta(f, flags, &size) == 0 : 1;
+        /* the driver's setting, and the FAPL's (H5Pset_file_locking) */
+        hbool_t use_locks = 1, ignore = 0;
+        if (H5Pget_file_locking(fapl_id, &use_locks, &ignore) < 0)
+            use_locks = 1;
+        int ok = f->rank == 0 ? open_meta(f, flags, f->fa.locking && use_locks, &size) == 0 : 1;
         if (!par_bcast_int(f, ok)) {
             if (f->rank != 0)
                 ERR(H5E_CANTOPENFILE, "rank 0 could not open %s/%s", f->fa.pool, f->name);
@@ -895,6 +918,8 @@ fail:
         }
 #endif
         index_wait(f);
+        if (f->locked)
+            rados_unlock(f->io, f->oid0, LOCK_NAME, f->cookie);
         if (f->io)
             rados_ioctx_destroy(f->io);
         free(f->name);
@@ -1450,17 +1475,14 @@ static herr_t H5FD__rados_lock(H5FD_t *_file, hbool_t rw)
         return -1;
     if (!f->fa.locking || f->rank != 0) /* parallel: rank 0 holds it for all */
         return 0;
+    if (f->locked) /* taken exclusively by an open that created or truncated */
+        return 0;
     if (rw)
         r = rados_lock_exclusive(f->io, f->oid0, LOCK_NAME, f->cookie, "hdf5 writer", NULL, 0);
     else
         r = rados_lock_shared(f->io, f->oid0, LOCK_NAME, f->cookie, "hdf5", "hdf5 reader", NULL, 0);
-    if (r < 0) {
-        ERR(H5E_CANTLOCKFILE,
-            "%s is locked by another client (%s); break a stale lock with "
-            "'rados -p %s lock list %s' and 'lock break', or set HDF5_USE_FILE_LOCKING=FALSE",
-            f->name, strerror(-r), f->fa.pool, f->oid0);
-        return -1;
-    }
+    if (r < 0)
+        return lock_failed(f, r);
     f->locked = 1;
     return 0;
 }
