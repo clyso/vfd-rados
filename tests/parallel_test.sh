@@ -27,8 +27,9 @@ fi
 
 echo "## index splits under concurrent creates and deletes"
 # every rank in one directory, deleting every other file it made; tiny split
-# threshold so the directory splits several times while it fills
-out=$(H5RADOS_SPLIT_KEYS=50 H5RADOS_SPLIT_SAMPLE=20 STORM_FLAT=1 STORM_DEL=1 \
+# threshold and pages so the directory splits several times while it fills,
+# in many slices, with deletes landing mid-split (it usually ends mid-split)
+out=$(H5RADOS_SPLIT_KEYS=20 H5RADOS_SPLIT_SAMPLE=3 H5RADOS_SPLIT_PAGE=3 STORM_FLAT=1 STORM_DEL=1 \
     $MPIRUN -n "$RANKS" "$BUILD/storm" flat 300 2>&1)
 echo "$out" | grep -q "^storm" && ok "storm" || fail "storm: $out"
 expect "check: nothing lost, stale or misplaced" 0 "$(rc $T check)"

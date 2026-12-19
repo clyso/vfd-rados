@@ -444,7 +444,30 @@ static inline RIDX_UNUSED int rindex_del(rados_ioctx_t io, const char *name)
         return -ENAMETOOLONG;
     char        dir[RIDX_NAME_MAX + 1];
     const char *base = rindex_split(name, dir, sizeof dir);
-    return rindex_apply(io, dir, base, NULL);
+    int         r    = rindex_apply(io, dir, base, NULL);
+    if (r < 0)
+        return r;
+    /* During a split from m to 2m fragments the entry may not have moved to
+     * its new fragment yet: remove it from the old one too. If the split
+     * has copied it meanwhile, the copy is dropped by the split's own check
+     * (stripe 0 is gone; deletes remove it before the entry). */
+    char          oid[RIDX_OIDLEN];
+    unsigned char mb[8], nb[8];
+    rindex_frag_oid(dir, 0, oid);
+    if (rados_getxattr(io, oid, RIDX_SPLITTING, (char *)mb, sizeof mb) != 8)
+        return 0;
+    uint64_t m = rindex_get_le64(mb), home = rindex_frag_of(base, 2 * m);
+    if (home < m)
+        return 0; /* the entry does not move */
+    rindex_frag_oid(dir, home - m, oid);
+    rindex_le64(nb, 2 * m);
+    const char      *keys[1] = {base};
+    rados_write_op_t op      = rados_create_write_op();
+    rados_write_op_cmpxattr(op, RIDX_NFRAGS, LIBRADOS_CMPXATTR_OP_EQ, (const char *)nb, 8);
+    rados_write_op_omap_rm_keys(op, keys, 1);
+    r = rados_write_op_operate(op, io, oid, NULL, 0);
+    rados_release_write_op(op);
+    return r == -ECANCELED || r == -ENOENT ? 0 : r; /* that split is over */
 }
 
 /* The asynchronous fast path for the driver: one guarded op with the cached
@@ -631,9 +654,12 @@ static inline int rindex_visit(const char *dir, const char *key, const unsigned 
     return fn(path, val, ctx);
 }
 
+/* Key order; for a key in two fragments (a split moving it), the higher
+ * fragment first: its copy is the one writers update. */
 static inline int rindex_heap_less(rindex_frag_rd_t *fr, uint32_t a, uint32_t b)
 {
-    return strcmp(fr[a].keys[fr[a].pos], fr[b].keys[fr[b].pos]) < 0;
+    int c = strcmp(fr[a].keys[fr[a].pos], fr[b].keys[fr[b].pos]);
+    return c < 0 || (c == 0 && a > b);
 }
 
 static inline void rindex_heap_down(rindex_frag_rd_t *fr, uint32_t *h, size_t len, size_t i)
