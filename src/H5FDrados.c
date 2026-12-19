@@ -395,17 +395,10 @@ static void put_le64(unsigned char *p, uint64_t v)
  * one is waited for at close. */
 static void index_check_split(H5FD_rados_t *f)
 {
-    static unsigned long n;
-    static long          sample = -1;
-    if (sample < 0) {
-        const char *e = getenv("H5RADOS_SPLIT_SAMPLE"); /* for tests */
-        sample        = e && atol(e) > 0 ? atol(e) : RIDX_SAMPLE;
-    }
-    if (++n % (unsigned long)sample == 0) {
-        int r = rindex_maybe_split(f->io, f->name, rindex_split_limit());
-        if (r < 0 && debug_level())
-            fprintf(stderr, "vfd-rados: splitting the index directory of %s: %s\n", f->name, strerror(-r));
-    }
+    static rindex_sampler_t sampler = RINDEX_SAMPLER_INIT;
+    int                     r       = rindex_sample(&sampler, f->io, f->name);
+    if (r < 0 && debug_level())
+        fprintf(stderr, "vfd-rados: splitting an index directory (updating %s): %s\n", f->name, strerror(-r));
 }
 
 static void index_wait(H5FD_rados_t *f)

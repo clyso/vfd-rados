@@ -85,7 +85,7 @@ echo "## a splitter that dies: its lock expires, the split resumes"
 for i in $(seq 1 60); do $F write "crash/f$i.h5" 1 || fail "write crash/f$i.h5"; done
 expect "split dies midway" 99 "$(H5RADOS_SPLIT_LEASE=3 H5RADOS_TEST_SPLIT_CRASH=1 rc $T reshard -t 10)"
 expect "check reports the unfinished split" 1 \
-    "$($T check 2>&1 >/dev/null | grep -c '^unfinished split: crash/')"
+    "$($T check 2>&1 >/dev/null | grep -c '^split in progress: crash/')"
 expect "all 60 files still listed mid-split" 60 "$($T ls crash | wc -l | tr -d ' ')"
 expect "ls -U mid-split: each once" "$($T ls crash)" "$($T ls -U crash | sort)"
 expect "lookup mid-split" 1 "$($T stat crash/f33.h5 | grep -v STALE | grep -c 'index: size')"
@@ -118,6 +118,29 @@ expect "an index in a newer format is refused" 1 "$(rc $T ls fmt)"
 printf '\001\0\0\0\0\0\0\0' | $RADOS setxattr "$frag" fmt
 expect "and read again at format 1" "$(printf 'fmt/new.h5\nfmt/old.h5')" "$($T ls fmt)"
 $RADOS setxattr fmt/new.h5.0000000000000000 h5.fmt < <(printf '\001\0\0\0\0\0\0\0')
+
+echo "## a split done in slices by the driver, a few entries per update"
+for i in $(seq 1 40); do $F write "slices/s$i.h5" 1 || fail "write slices/s$i.h5"; done
+sliced() { H5RADOS_SPLIT_KEYS=10 H5RADOS_SPLIT_SAMPLE=1 H5RADOS_SPLIT_PAGE=4 "$@"; }
+frag0=$(for o in $($RADOS ls | grep '^h5rados\.d\.[0-9a-f]*$'); do
+    [ "$($RADOS getxattr "$o" path 2>/dev/null)" == slices ] && echo "$o"; done)
+sliced $F write slices/s41.h5 1
+expect "one update started the split and stopped after a slice" 1 \
+    "$($RADOS listxattr "$frag0" | grep -c '^split_pos$')"
+expect "check: split in progress, not an error" "1 0" \
+    "$($T check 2>&1 >/dev/null | grep -c '^split in progress: slices/') $(rc $T check)"
+expect "all 41 files listed mid-split" 41 "$($T ls slices | wc -l | tr -d ' ')"
+expect "ls -U mid-split: each once" "$($T ls slices)" "$($T ls -U slices | sort)"
+expect "lookup mid-split" 1 "$($T stat slices/s17.h5 | grep -v STALE | grep -c 'index: size')"
+for i in $(seq 42 80); do
+    $RADOS listxattr "$frag0" | grep -q '^splitting$' || break
+    sliced $F write "slices/s$i.h5" 1 || fail "write slices/s$i.h5"
+done
+expect "later updates finished it" 0 "$($RADOS listxattr "$frag0" | grep -c '^split')"
+expect "every file still listed" "$(ls_n=$($T ls slices | wc -l); echo $ls_n)" "$($T ls -U slices | wc -l)"
+expect "check after the sliced split" 0 "$(rc $T check)"
+nf=$($RADOS getxattr "$frag0" nfrags | od -An -tu8 | tr -d ' ')
+[ "$nf" -ge 2 ] && ok "slices/ now has $nf fragments" || fail "slices/ has $nf fragments"
 
 echo "## long names"
 long=$(printf 'n%.0s' $(seq 1 1500))

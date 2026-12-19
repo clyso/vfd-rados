@@ -553,7 +553,7 @@ static int reshard_dir(const char *dir, rs_ctx_t *c)
         }
         if (!over && !rindex_split_pending(io, dir))
             break; /* not too big, and no split left unfinished */
-        if ((r = rindex_split_dir(io, dir)) < 0)
+        if ((r = rindex_split_dir(io, dir, 0)) < 0)
             return r;
         if (r == 0)
             break; /* someone else is splitting it, or at the limit */
@@ -638,7 +638,7 @@ static int cmd_mkdir(int argc, char **argv)
             n = 1;
         }
         for (int tries = 0; (long)n < frags && tries < 100; tries++) {
-            if ((r = rindex_split_dir(io, dir)) < 0)
+            if ((r = rindex_split_dir(io, dir, 0)) < 0)
                 die("splitting the directory", r);
             if (r == 0)
                 usleep(100000); /* someone else is splitting it */
@@ -660,6 +660,25 @@ typedef struct {
     long files, dirs, misplaced, dups, ghosts, stale, frags, unfinished;
 } ck_ctx_t;
 
+static int frag_has(const char *oid, const char *key)
+{
+    rados_omap_iter_t it;
+    int               rval = 0;
+    const char       *keys[1] = {key};
+    size_t            lens[1] = {strlen(key)};
+    rados_read_op_t   op      = rados_create_read_op();
+    rados_read_op_omap_get_vals_by_keys2(op, keys, 1, lens, &it, &rval);
+    int found = 0;
+    if (rados_read_op_operate(op, io, oid, 0) == 0) {
+        char  *k, *v;
+        size_t kl, vl;
+        found = rados_omap_get_next2(it, &k, &v, &kl, &vl) == 0 && k != NULL;
+        rados_omap_get_end(it);
+    }
+    rados_release_read_op(op);
+    return found;
+}
+
 static int check_dir(const char *dir, ck_ctx_t *c)
 {
     uint64_t n = 0;
@@ -668,9 +687,16 @@ static int check_dir(const char *dir, ck_ctx_t *c)
         return r;
     if (n == 0)
         return 0;
+    uint64_t half = 0; /* during a split from half to n fragments */
     if (rindex_split_pending(io, dir)) {
+        char          oid0[RIDX_OIDLEN];
+        unsigned char mb[8];
+        rindex_frag_oid(dir, 0, oid0);
+        if (rados_getxattr(io, oid0, RIDX_SPLITTING, (char *)mb, sizeof mb) == 8 &&
+            rindex_get_le64(mb) * 2 == n)
+            half = n / 2;
         c->unfinished++;
-        fprintf(stderr, "unfinished split: %s/ (its splitter stopped; 'h5rados reshard' finishes it)\n",
+        fprintf(stderr, "split in progress: %s/ (later updates continue it; 'h5rados reshard' finishes it)\n",
                 dir[0] ? dir : "(top)");
     }
     c->frags += (long)n;
@@ -686,7 +712,17 @@ static int check_dir(const char *dir, ck_ctx_t *c)
             const char          *key = f.keys[f.pos];
             const unsigned char *v   = f.vals + (size_t)f.pos * RIDX_VAL_LEN;
             f.pos++;
-            if (rindex_frag_of(key, n) != k) {
+            uint64_t home = rindex_frag_of(key, n);
+            if (half && k < half && home == k + half) {
+                /* not moved yet, or copied and not yet removed: count it in
+                 * its new fragment if it is there already, here if not */
+                char to[RIDX_OIDLEN];
+                rindex_frag_oid(dir, home, to);
+                if (frag_has(to, key))
+                    continue;
+                home = k;
+            }
+            if (home != k) {
                 c->misplaced++;
                 fprintf(stderr, "misplaced: %s/%s in fragment %" PRIu64 " of %" PRIu64 "\n", dir, key, k, n);
                 continue;
@@ -742,9 +778,9 @@ static int cmd_check(int argc, char **argv)
     c.dups = c.misplaced;
     long missing = inpool - (c.files - c.ghosts);
     printf("%ld files in the pool; index: %ld files, %ld dirs, %ld fragments; misplaced %ld, ghosts %ld, "
-           "stale %ld, unindexed %ld, unfinished splits %ld\n",
+           "stale %ld, unindexed %ld, splits in progress %ld\n",
            inpool, c.files, c.dirs, c.frags, c.misplaced, c.ghosts, c.stale, missing, c.unfinished);
-    return c.misplaced || c.ghosts || c.stale || missing || c.unfinished ? 1 : 0;
+    return c.misplaced || c.ghosts || c.stale || missing ? 1 : 0; /* a split in progress is normal */
 }
 
 

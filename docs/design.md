@@ -122,7 +122,11 @@ the directory is split by doubling `nfrags`. The splitter
    that split from the recorded count: every step below can be repeated);
 3. creates fragments `n..2n-1` with `nfrags = 2n`;
 4. sets `nfrags = 2n` on fragments `0..n-1`, fragment 0 first, so writers
-   learn the new count at their next update;
+   learn the new count at their next update. Steps 3 and 4 run in one go,
+   64 operations in flight: a writer that has read `2n` from fragment 0
+   and meets an old fragment still saying `n` retries until it says `2n`.
+   Then the xattr `split_pos` on fragment 0 records where the moves stand
+   (a fragment number and the last key moved);
 5. moves every entry whose hash now selects fragment `k+n` from fragment
    `k`: copy, then remove. The copy is conditional per key, in the same
    operation, on the key being absent in the destination (`omap_cmp` with
@@ -130,11 +134,20 @@ the directory is split by doubling `nfrags`. The splitter
    writer has meanwhile written there is never overwritten. After copying,
    a copied file whose stripe 0 is gone (deleted during the move; deletes
    remove the objects before the entry) is removed again from the
-   destination, guarded on its value being still the copied one;
-6. removes `splitting` and unlocks.
+   destination, guarded on its value being still the copied one. After
+   each page (1,000 entries) `split_pos` is updated, so the moves can stop
+   after any page and resume there;
+6. removes `split_pos` and `splitting`, and unlocks.
 
-`h5rados check` reports a directory with `splitting` set and no splitter
-working on it, and `h5rados reshard` finishes the split.
+**Splits in slices.** A driver never does a whole split inside an
+application's call. Its sampled check (1 update in 4,096) starts a split
+with steps 1-4 and the first slice of step 5 (2 pages), then unlocks.
+While the split is unfinished, the process moves the next slice every 64
+updates, and so does any other process that meets the split. A slice
+costs about 0.1 s; a whole split of a large directory takes minutes, and
+before this ran in one call. `h5rados reshard` does whole splits.
+`h5rados check` reports a split in progress (not as an error) and counts
+an entry in transit once.
 
 A listing during a split may see an entry in two fragments and must show it
 once; it never misses one. The driver checks a sample of its updates (1 in
