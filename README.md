@@ -198,6 +198,8 @@ Creating small files (16 ranks, one dataset each, a directory per rank):
 - A lock left by a crashed client stays until broken (`rados lock break`,
   shown by `h5rados stat`).
 - File names (paths in the pool) are limited to 2,000 bytes.
+- No rename (and no `h5rados mv`): a file's objects are named after its
+  path, and RADOS cannot rename objects. Moving a file means copying it.
 - `h5rados reindex` and `check` run in one process; a pool of hundreds of
   millions of files needs a parallel version.
 - The driver ID is provisional until registered with The HDF Group; files
