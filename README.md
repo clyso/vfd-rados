@@ -146,7 +146,7 @@ $ h5rados -p hdf5 ls -l runs/2026-12-17
 
 | command | |
 |---|---|
-| `ls [-l] [-R] [DIR]` | list a directory (or, with `-R`, a tree) |
+| `ls [-l] [-R] [-U] [DIR]` | list a directory (or, with `-R`, a tree); `-U` unsorted, which reads one index fragment at a time (faster for very large directories) |
 | `stat NAME...` | size, stripe unit, objects, lock holders, index entry |
 | `get NAME LOCALFILE` | copy out as a normal HDF5 file |
 | `put [-s SU] [-f] LOCALFILE NAME` | copy a local file in |
@@ -169,8 +169,8 @@ spread over 16 objects from the start.
 ## How files are stored
 
 A file is cut into stripes of 4 MiB (by default), one RADOS object each,
-named `<name>.<stripe number in hex>`; the first carries the file's size
-and stripe unit as xattrs. The bytes are those of an ordinary HDF5 file.
+named `<name>.<stripe number in hex>`; the first carries the file's size,
+stripe unit and format version as xattrs. The bytes are those of an ordinary HDF5 file.
 [docs/design.md](docs/design.md) describes the format, the index, locking
 and parallel mode in full.
 

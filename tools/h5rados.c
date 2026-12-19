@@ -88,18 +88,6 @@ static void stripe_oid(char *buf, size_t n, const char *name, uint64_t i)
     snprintf(buf, n, "%s.%016" PRIx64, name, i);
 }
 
-static int get_u64(const char *oid, const char *key, uint64_t *v)
-{
-    unsigned char b[8];
-    int           r = rados_getxattr(io, oid, key, (char *)b, sizeof b);
-    if (r < 0)
-        return r;
-    if (r != 8)
-        return -EINVAL;
-    *v = rindex_get_le64(b);
-    return 0;
-}
-
 static int set_u64(const char *oid, const char *key, uint64_t v)
 {
     unsigned char b[8];
@@ -107,15 +95,22 @@ static int set_u64(const char *oid, const char *key, uint64_t v)
     return rados_setxattr(io, oid, key, (const char *)b, 8);
 }
 
+static const char *meta_err(int r)
+{
+    return r == -EINVAL            ? "not an vfd-rados file"
+           : r == -EPROTONOSUPPORT ? "written in a newer format than this h5rados reads (h5.fmt)"
+                                   : strerror(-r);
+}
+
 /* A file's truth: stripe 0's xattrs. */
 static int file_meta(const char *name, uint64_t *size, uint64_t *su)
 {
     char oid[RIDX_NAME_MAX + 32];
     stripe_oid(oid, sizeof oid, name, 0);
-    int r = get_u64(oid, XATTR_SIZE, size);
+    int r = rfmt_read_file_meta(io, oid, size, su);
     if (r < 0)
         return r == -ENODATA ? -EINVAL : r;
-    if (get_u64(oid, XATTR_SU, su) < 0 || *su == 0)
+    if (*su == 0)
         *su = DEFAULT_SU;
     return 0;
 }
@@ -146,9 +141,14 @@ static void fmt_time(char *buf, size_t n, uint64_t ms)
 /* ---------------------------------------------------------------- ls */
 
 typedef struct {
-    int  lng, rec;
+    int  lng, rec, unsorted;
     long nfiles, ndirs;
 } ls_ctx_t;
+
+static int ls_walk(const char *dir, rindex_visit_fn fn, ls_ctx_t *c)
+{
+    return c->unsorted ? rindex_walk_unordered(io, dir, fn, c) : rindex_walk(io, dir, fn, c);
+}
 
 static void print_entry(const char *path, const unsigned char *val, int lng)
 {
@@ -177,7 +177,7 @@ static int ls_visit(const char *path, const unsigned char *val, void *_c)
     if (val[0] == 'd') {
         c->ndirs++;
         if (c->rec) {
-            int r = rindex_walk(io, path, ls_visit, c);
+            int r = ls_walk(path, ls_visit, c);
             if (r < 0 && r != -ENOENT)
                 return r;
         }
@@ -189,12 +189,14 @@ static int ls_visit(const char *path, const unsigned char *val, void *_c)
 
 static int cmd_ls(int argc, char **argv)
 {
-    ls_ctx_t c = {0, 0, 0, 0};
+    ls_ctx_t c = {0, 0, 0, 0, 0};
     int      opt;
     optind   = 1;
-    while ((opt = getopt(argc, argv, "lR")) != -1) {
+    while ((opt = getopt(argc, argv, "lRU")) != -1) {
         if (opt == 'l')
             c.lng = 1;
+        else if (opt == 'U')
+            c.unsorted = 1;
         else if (opt == 'R')
             c.rec = 1;
         else
@@ -215,7 +217,7 @@ static int cmd_ls(int argc, char **argv)
             fprintf(stderr, "(use 'h5rados stat %s' for details)\n", path);
         return 0;
     }
-    int r = rindex_walk(io, path, ls_visit, &c);
+    int r = ls_walk(path, ls_visit, &c);
     fflush(stdout);
     if (r == -ENOENT) {
         if (path[0])
@@ -223,6 +225,10 @@ static int cmd_ls(int argc, char **argv)
         else
             fprintf(stderr, "h5rados: no index in pool %s%s%s; run 'h5rados reindex'\n", pool,
                     nspace[0] ? " namespace " : "", nspace);
+        return 1;
+    }
+    if (r == -EAGAIN) {
+        fprintf(stderr, "h5rados: a directory was split while it was listed; entries may be missing: list again\n");
         return 1;
     }
     if (r < 0)
@@ -242,7 +248,7 @@ static int cmd_stat(int argc, char **argv)
         uint64_t    size, su;
         int         r = file_meta(name, &size, &su);
         if (r < 0) {
-            fprintf(stderr, "h5rados: %s: %s\n", name, r == -EINVAL ? "not an vfd-rados file" : strerror(-r));
+            fprintf(stderr, "h5rados: %s: %s\n", name, meta_err(r));
             ret = 1;
             continue;
         }
@@ -425,6 +431,7 @@ static int cmd_put(int argc, char **argv)
     rados_write_op_truncate(op, 0);
     rados_write_op_setxattr(op, XATTR_SIZE, (const char *)z, 8);
     rados_write_op_setxattr(op, XATTR_SU, (const char *)b, 8);
+    rfmt_set_file(op);
     int r = rados_write_op_operate(op, io, oid, NULL, 0);
     rados_release_write_op(op);
     if (r < 0)
@@ -472,7 +479,7 @@ static int remove_file(const char *name, int force)
     uint64_t size, su;
     int      r = file_meta(name, &size, &su);
     if (r < 0) {
-        fprintf(stderr, "h5rados: %s: %s\n", name, r == -EINVAL ? "not an vfd-rados file" : strerror(-r));
+        fprintf(stderr, "h5rados: %s: %s\n", name, meta_err(r));
         return -1;
     }
     char oid[RIDX_NAME_MAX + 32];
@@ -554,7 +561,9 @@ static int reshard_dir(const char *dir, rs_ctx_t *c)
         rindex_read_nfrags(io, dir, &n);
         fprintf(stderr, "split %s%s to %" PRIu64 " fragments\n", dir[0] ? dir : "(top)", dir[0] ? "/" : "", n);
     }
-    int r = rindex_walk(io, dir, reshard_visit, c);
+    int r = -EAGAIN;
+    for (int tries = 0; r == -EAGAIN && tries < 5; tries++) /* split by someone else meanwhile */
+        r = rindex_walk_unordered(io, dir, reshard_visit, c);
     return r == -ENOENT ? 0 : r;
 }
 
@@ -621,8 +630,7 @@ static int cmd_mkdir(int argc, char **argv)
             rindex_le64(nb, 1);
             rados_write_op_t op = rados_create_write_op();
             rados_write_op_create(op, LIBRADOS_CREATE_EXCLUSIVE, NULL);
-            rados_write_op_setxattr(op, RIDX_NFRAGS, (const char *)nb, 8);
-            rados_write_op_setxattr(op, RIDX_PATH, dir, strlen(dir));
+            rindex_new_frag(op, dir, nb);
             r = rados_write_op_operate(op, io, oid, NULL, 0);
             rados_release_write_op(op);
             if (r < 0 && r != -EEXIST)
@@ -808,7 +816,7 @@ static void usage(void)
 {
     fprintf(stderr,
             "usage: h5rados [-c ceph.conf] [-i id] [-p pool] [-N namespace] COMMAND ...\n"
-            "  ls [-l] [-R] [PREFIX]   list files (directory levels fold unless -R)\n"
+            "  ls [-l] [-R] [-U] [DIR] list a directory (-R: a tree; -U: unsorted, faster)\n"
             "  stat NAME...            size, stripes, lockers, index entry\n"
             "  get NAME LOCALFILE      copy out to a local file\n"
             "  put [-f] [-s SU] LOCALFILE NAME   copy a local file in\n"

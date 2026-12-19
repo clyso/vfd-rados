@@ -74,6 +74,7 @@ expect "mkdir -f 8" "many/: 8 fragments" "$($T mkdir -f 8 many)"
 for i in $(seq 1 40); do $F write "many/f$i.h5" 1 || fail "write many/f$i.h5"; done
 expect "40 files listed" 40 "$($T ls many | wc -l | tr -d ' ')"
 expect "listing sorted" 0 "$(rc sort -c <($T ls many))"
+expect "ls -U: the same entries, unsorted" "$($T ls many)" "$($T ls -U many | sort)"
 expect "check" 0 "$(rc $T check)"
 expect "reshard -t 2" 0 "$(rc $T reshard -t 2)"
 expect "still 40 files" 40 "$($T ls many | wc -l | tr -d ' ')"
@@ -86,11 +87,37 @@ expect "split dies midway" 99 "$(H5RADOS_SPLIT_LEASE=3 H5RADOS_TEST_SPLIT_CRASH=
 expect "check reports the unfinished split" 1 \
     "$($T check 2>&1 >/dev/null | grep -c '^unfinished split: crash/')"
 expect "all 60 files still listed mid-split" 60 "$($T ls crash | wc -l | tr -d ' ')"
+expect "ls -U mid-split: each once" "$($T ls crash)" "$($T ls -U crash | sort)"
 expect "lookup mid-split" 1 "$($T stat crash/f33.h5 | grep -v STALE | grep -c 'index: size')"
 sleep 4
 expect "reshard after the lease ran out" 0 "$(rc $T reshard -t 10)"
 expect "check after the resumed split" 0 "$(rc $T check)"
 expect "still 60 files" 60 "$($T ls crash | wc -l | tr -d ' ')"
+
+echo "## a directory of 1024 fragments: heap merge, small pages, parallel reads"
+expect "mkdir -f 1024" "wide/: 1024 fragments" "$($T mkdir -f 1024 wide)"
+for i in $(seq 1 150); do $F write "wide/w$i.h5" 1 || fail "write wide/w$i.h5"; done
+expect "150 files, sorted" "$(seq 1 150 | sed 's/^/wide\/w/; s/$/.h5/' | sort)" "$($T ls wide)"
+expect "ls -U: the same 150" "$($T ls wide)" "$($T ls -U wide | sort)"
+expect "ls -R through it" 1 "$($T ls -R | grep -c '^wide/w77\.h5$')"
+
+echo "## format versions"
+expect "a new file records format 1" 0100000000000000 "$($RADOS getxattr a/two.h5.0000000000000000 h5.fmt | xxd -p)"
+expect "a new directory fragment records index format 1" 0100000000000000 \
+    "$($RADOS getxattr "$($RADOS ls | grep '^h5rados\.d\.' | head -1)" fmt | xxd -p)"
+$F write fmt/old.h5 100 && $RADOS rmxattr fmt/old.h5.0000000000000000 h5.fmt
+expect "a file without the marker (format 1) still reads" 0 "$(rc $F verify fmt/old.h5 100)"
+$F write fmt/new.h5 100 && printf '\002\0\0\0\0\0\0\0' | $RADOS setxattr fmt/new.h5.0000000000000000 h5.fmt
+expect "a file in a newer format is refused by the driver" 1 "$(rc $F verify fmt/new.h5 100)"
+expect "and by h5rados, saying why" 1 "$($T stat fmt/new.h5 2>&1 | grep -c 'newer format')"
+expect "and is not overwritten by a create" 1 "$(rc $F write fmt/new.h5 10)"
+frag=$(for o in $($RADOS ls | grep '^h5rados\.d\.[0-9a-f]*$'); do
+    [ "$($RADOS getxattr "$o" path 2>/dev/null)" == fmt ] && echo "$o"; done)
+printf '\002\0\0\0\0\0\0\0' | $RADOS setxattr "$frag" fmt
+expect "an index in a newer format is refused" 1 "$(rc $T ls fmt)"
+printf '\001\0\0\0\0\0\0\0' | $RADOS setxattr "$frag" fmt
+expect "and read again at format 1" "$(printf 'fmt/new.h5\nfmt/old.h5')" "$($T ls fmt)"
+$RADOS setxattr fmt/new.h5.0000000000000000 h5.fmt < <(printf '\001\0\0\0\0\0\0\0')
 
 echo "## long names"
 long=$(printf 'n%.0s' $(seq 1 1500))

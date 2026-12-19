@@ -389,25 +389,6 @@ static void put_le64(unsigned char *p, uint64_t v)
     for (int i = 0; i < 8; i++)
         p[i] = (unsigned char)(v >> (8 * i));
 }
-static uint64_t get_le64(const unsigned char *p)
-{
-    uint64_t v = 0;
-    for (int i = 0; i < 8; i++)
-        v |= (uint64_t)p[i] << (8 * i);
-    return v;
-}
-
-static int read_u64_xattr(rados_ioctx_t io, const char *oid, const char *key, uint64_t *v)
-{
-    unsigned char buf[8];
-    int           r = rados_getxattr(io, oid, key, (char *)buf, sizeof buf);
-    if (r < 0)
-        return r;
-    if (r != 8)
-        return -EINVAL;
-    *v = get_le64(buf);
-    return 0;
-}
 
 /* The index is a convenience: report a failure, never fail the I/O. Its
  * updates are asynchronous and overlap the file's own operations; the last
@@ -773,7 +754,7 @@ static int open_meta(H5FD_rados_t *f, unsigned flags, int lock_early, uint64_t *
             return lock_failed(f, r);
         f->locked = 1;
     }
-    r = read_u64_xattr(f->io, f->oid0, XATTR_SIZE, &size);
+    r = rfmt_read_file_meta(f->io, f->oid0, &size, &su);
     if (r == 0)
         exists = 1;
     else if (r == -ENOENT)
@@ -782,10 +763,12 @@ static int open_meta(H5FD_rados_t *f, unsigned flags, int lock_early, uint64_t *
         exists = 0; /* a stray object of the same name (or just our lock): overwrite it */
     else {
         ERR(H5E_CANTOPENFILE, "%s/%s: %s", f->fa.pool, f->oid0,
-            r == -ENODATA ? "object exists but is not an vfd-rados file" : strerror(-r));
+            r == -ENODATA            ? "object exists but is not an vfd-rados file"
+            : r == -EPROTONOSUPPORT ? "written in a newer format than this driver reads (h5.fmt)"
+                                     : strerror(-r));
         return -1;
     }
-    if (exists && read_u64_xattr(f->io, f->oid0, XATTR_SU, &su) == 0 && su > 0)
+    if (exists && su > 0)
         f->su = su; /* an existing file keeps the stripe unit it was made with */
 
     if (exists && (flags & H5F_ACC_EXCL)) {
@@ -811,6 +794,7 @@ static int open_meta(H5FD_rados_t *f, unsigned flags, int lock_early, uint64_t *
         rados_write_op_truncate(op, 0);
         rados_write_op_setxattr(op, XATTR_SIZE, (const char *)sz, 8);
         rados_write_op_setxattr(op, XATTR_SU, (const char *)sb, 8);
+        rfmt_set_file(op);
         r = rados_write_op_operate(op, f->io, f->oid0, NULL, 0);
         rados_release_write_op(op);
         if (r < 0) {
@@ -1544,13 +1528,12 @@ static herr_t H5FD__rados_delete(const char *name, hid_t fapl_id)
     f.oidlen = strlen(obj) + 18;
     f.oid0   = malloc(f.oidlen);
     stripe_oid(&f, 0, f.oid0);
-    if ((r = read_u64_xattr(f.io, f.oid0, XATTR_SIZE, &size)) < 0) {
-        ERR(H5E_CANTDELETEFILE, "%s/%s: %s", f.fa.pool, obj, strerror(-r));
+    if ((r = rfmt_read_file_meta(f.io, f.oid0, &size, &f.su)) < 0) {
+        ERR(H5E_CANTDELETEFILE, "%s/%s: %s", f.fa.pool, obj,
+            r == -EPROTONOSUPPORT ? "written in a newer format than this driver reads" : strerror(-r));
         ret = -1;
         goto out;
     }
-    f.su = 0;
-    read_u64_xattr(f.io, f.oid0, XATTR_SU, &f.su);
     if (!f.su)
         f.su = DEFAULT_STRIPE_UNIT;
     if (remove_stripes(&f, 1, nstripes(&f, size)) < 0)

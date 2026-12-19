@@ -15,10 +15,12 @@ A file is a byte array of length `size`, cut into stripes of `su` bytes
 
 in the file's pool and namespace, for example `runs/a.h5.0000000000000000`.
 
-- **Stripe 0 always exists.** It carries two xattrs, each an unsigned 64-bit
-  little-endian integer:
+- **Stripe 0 always exists.** It carries these xattrs, each an unsigned
+  64-bit little-endian integer:
   - `h5.size`: the file's length in bytes;
-  - `h5.su`: its stripe unit.
+  - `h5.su`: its stripe unit;
+  - `h5.fmt`: the file format version, 1 (see "Format versions" below).
+    A file without it is version 1.
   The xattrs are the truth about a file; everything else (the index below)
   is derived from them.
 - **Other stripes may be missing**, and any stripe may be shorter than `su`.
@@ -72,13 +74,20 @@ the top) has fragments
     h5rados.d.<FNV-1a-64(D) as 16 hex digits>          fragment 0
     h5rados.d.<FNV-1a-64(D) as 16 hex digits>.<k as 4 hex digits>   fragment k > 0
 
-FNV-1a-64: offset basis `0xcbf29ce484222325`, prime `0x100000001b3`, over
-the bytes of the string.
+FNV-1a-64 here: offset basis `0x14650fb0739d0383` (1469598103934665603),
+prime `0x100000001b3`, over the bytes of the string. This is *not* the standard FNV offset basis
+(`0xcbf29ce484222325`, 14695981039346656037): a digit was lost when the
+code was written. The hash spreads names just as well; it is part of index
+format 1 and stays, and other implementations must use this value. The top
+directory `""` is therefore `h5rados.d.14650fb0739d0383`.
 
 Every fragment has xattrs
 
 - `nfrags`: the directory's fragment count, u64 little-endian, a power of two;
-- `path`: `D` itself (for tools that walk fragments).
+- `path`: `D` itself (for tools that walk fragments);
+- `fmt`: the index format version, 1 (u64 LE; absent means 1);
+- `splitting`, on fragment 0 only while a split runs: the count being
+  doubled (see Splits).
 
 **Entries.** The entry for base name `N` (the part after the last `/`) is in
 fragment `FNV-1a-64(N) mod nfrags`, as an omap key `N` with a 25-byte value:
@@ -137,16 +146,53 @@ once; it never misses one. The driver checks a sample of its updates (1 in
 directory many writers will fill at once (one fragment serializes their
 updates on one OSD).
 
-**Listing.** `h5rados ls DIR` reads `nfrags` from fragment 0, then merges
-the fragments in key order, a page (1,000 keys) of each at a time, dropping
-duplicates. Memory is bounded by the number of fragments, not the size of
-the directory; `-R` descends through `d` entries.
+**Listing.** Two ways, both reading `nfrags` from fragment 0 first:
+
+- *Unordered* (GDAL's directory listing, `h5rados ls -U`): the fragments
+  one after another, a page (1,000 keys) at a time, the next fragment's
+  first page read ahead. Outside a split no entry is in two fragments, so
+  nothing needs merging. While a split is under way (`splitting` set) it
+  falls back to the sorted merge.
+- *Sorted* (`h5rados ls`): a heap merge of all fragments in key order,
+  dropping duplicates; the first page of every fragment is read in
+  parallel, and pages shrink as fragments grow in number, to keep about
+  64k entries in memory.
+
+Both re-read `nfrags` at the end: if a split started meanwhile, entries may
+have moved to fragments the listing did not read, so it reports `EAGAIN`
+and the caller lists again (GDAL does; `h5rados ls` says so). `-R`
+descends through `d` entries.
+
+For a directory of 1,000,000 entries on a single-host lab cluster:
+
+| fragments | sorted, before | sorted | unordered |
+|---|---|---|---|
+| 64 | 2.1 s | 1.3 s | 0.9 s |
+| 1,024 | 36.9 s | 7.4 s | 0.65 s |
+| 4,096 | 158.7 s | 13.1 s | 1.2 s |
 
 **Name length.** File names (paths in the pool) are limited to 2,000
 bytes, so that stripe objects (17 bytes longer) stay within RADOS' default
 `osd_max_object_name_len` of 2,048. The driver and `h5rados` refuse longer
 names (`ENAMETOOLONG`); `h5rados reindex` skips and reports any such
 objects it finds.
+
+## Format versions
+
+Two formats are versioned separately: a file's (stripe naming, stripe-0
+xattrs) by `h5.fmt` on stripe 0, the index's (object names, hash, values)
+by `fmt` on every fragment. Writers record the current version when they
+create the object; objects written before the markers existed have none and
+are version 1, the format described here. A reader that finds a version
+newer than it knows refuses the object (`EPROTONOSUPPORT`, reported as
+"written in a newer format") instead of misreading it, and does not
+overwrite or delete such a file either, since its stripes may be named
+differently.
+
+A change that old readers would misread gets a new version; additions they
+can ignore (a new xattr) do not. The index can always be rebuilt from the
+files (`h5rados reindex`), so an index format change needs no migration
+of data.
 
 ## Parallel mode
 
