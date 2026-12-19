@@ -130,110 +130,6 @@ static void fmt_time(char *buf, size_t n, uint64_t ms)
 
 /* ---------------------------------------------------------------- ls */
 
-/* One fragment of a directory, read a page at a time. */
-typedef struct {
-    char           oid[RIDX_OIDLEN];
-    char           after[1024];
-    char         **keys;
-    unsigned char *vals; /* RIDX_VAL_LEN each */
-    int            n, pos, done;
-} frag_rd_t;
-
-static void fr_free(frag_rd_t *f)
-{
-    for (int i = 0; i < f->n; i++)
-        free(f->keys[i]);
-    free(f->keys);
-    free(f->vals);
-    f->keys = NULL;
-    f->vals = NULL;
-    f->n = f->pos = 0;
-}
-
-/* Make f->pos < f->n unless the fragment is exhausted. */
-static int fr_fill(frag_rd_t *f)
-{
-    if (f->pos < f->n || f->done)
-        return 0;
-    fr_free(f);
-    rados_omap_iter_t it;
-    int               rval = 0;
-    unsigned char     more = 0;
-    rados_read_op_t   op   = rados_create_read_op();
-    rados_read_op_omap_get_vals2(op, f->after, "", 1000, &it, &more, &rval);
-    int r = rados_read_op_operate(op, io, f->oid, 0);
-    rados_release_read_op(op);
-    if (r == -ENOENT) {
-        f->done = 1;
-        return 0;
-    }
-    if (r < 0)
-        return r;
-    f->keys = malloc(1000 * sizeof *f->keys);
-    f->vals = calloc(1000, RIDX_VAL_LEN);
-    char  *key, *val;
-    size_t klen, vlen;
-    while (f->n < 1000 && rados_omap_get_next2(it, &key, &val, &klen, &vlen) == 0 && key) {
-        f->keys[f->n] = strndup(key, klen);
-        memcpy(f->vals + (size_t)f->n * RIDX_VAL_LEN, val, vlen < RIDX_VAL_LEN ? vlen : RIDX_VAL_LEN);
-        snprintf(f->after, sizeof f->after, "%s", f->keys[f->n]);
-        f->n++;
-    }
-    rados_omap_get_end(it);
-    if (!more || f->n == 0)
-        f->done = 1;
-    return 0;
-}
-
-typedef int (*visit_fn)(const char *path, const unsigned char *val, void *ctx);
-
-/* Visit the entries of directory dir in name order: a streaming merge of its
- * fragments, a page of each in memory at a time. Duplicates (an entry being
- * moved by a split) are visited once. -ENOENT if dir has no index. */
-static int walk_dir(const char *dir, visit_fn fn, void *ctx)
-{
-    uint64_t n = 0;
-    int      r = rindex_read_nfrags(io, dir, &n);
-    if (r < 0)
-        return r;
-    if (n == 0)
-        return -ENOENT;
-    frag_rd_t *fr = calloc(n, sizeof *fr);
-    for (uint64_t k = 0; k < n; k++)
-        rindex_frag_oid(dir, k, fr[k].oid);
-    for (;;) {
-        int best = -1;
-        for (uint64_t k = 0; k < n; k++) {
-            if ((r = fr_fill(&fr[k])) < 0)
-                goto out;
-            if (fr[k].pos < fr[k].n &&
-                (best < 0 || strcmp(fr[k].keys[fr[k].pos], fr[best].keys[fr[best].pos]) < 0))
-                best = (int)k;
-        }
-        if (best < 0)
-            break;
-        char path[2048];
-        char *key = fr[best].keys[fr[best].pos];
-        snprintf(path, sizeof path, "%s%s%s", dir, dir[0] ? "/" : "", key);
-        unsigned char val[RIDX_VAL_LEN];
-        memcpy(val, fr[best].vals + (size_t)fr[best].pos * RIDX_VAL_LEN, RIDX_VAL_LEN);
-        /* skip this key in every fragment (a split may hold it twice) */
-        char *dup = strdup(key);
-        for (uint64_t k = 0; k < n; k++)
-            if (fr[k].pos < fr[k].n && !strcmp(fr[k].keys[fr[k].pos], dup))
-                fr[k].pos++;
-        free(dup);
-        if ((r = fn(path, val, ctx)) < 0)
-            goto out;
-    }
-    r = 0;
-out:
-    for (uint64_t k = 0; k < n; k++)
-        fr_free(&fr[k]);
-    free(fr);
-    return r;
-}
-
 typedef struct {
     int  lng, rec;
     long nfiles, ndirs;
@@ -266,7 +162,7 @@ static int ls_visit(const char *path, const unsigned char *val, void *_c)
     if (val[0] == 'd') {
         c->ndirs++;
         if (c->rec) {
-            int r = walk_dir(path, ls_visit, c);
+            int r = rindex_walk(io, path, ls_visit, c);
             if (r < 0 && r != -ENOENT)
                 return r;
         }
@@ -304,7 +200,7 @@ static int cmd_ls(int argc, char **argv)
             fprintf(stderr, "(use 'h5rados stat %s' for details)\n", path);
         return 0;
     }
-    int r = walk_dir(path, ls_visit, &c);
+    int r = rindex_walk(io, path, ls_visit, &c);
     fflush(stdout);
     if (r == -ENOENT) {
         if (path[0])
@@ -319,41 +215,6 @@ static int cmd_ls(int argc, char **argv)
     if (c.lng)
         fprintf(stderr, "%ld file(s), %ld dir(s)\n", c.nfiles, c.ndirs);
     return 0;
-}
-
-/* An entry's index value; during a split it may still be in the old fragment. */
-static int index_lookup(const char *name, unsigned char *out)
-{
-    char        dir[1024];
-    const char *base = rindex_split(name, dir, sizeof dir);
-    uint64_t    n    = 0;
-    int         r    = rindex_read_nfrags(io, dir, &n);
-    if (r < 0)
-        return r;
-    for (uint64_t m = n; m >= 1; m /= 2) {
-        char oid[RIDX_OIDLEN];
-        rindex_frag_oid(dir, rindex_frag_of(base, m), oid);
-        rados_omap_iter_t it;
-        int               rval    = 0;
-        const char       *keys[1] = {base};
-        rados_read_op_t   op      = rados_create_read_op();
-        rados_read_op_omap_get_vals_by_keys(op, keys, 1, &it, &rval);
-        r = rados_read_op_operate(op, io, oid, 0);
-        rados_release_read_op(op);
-        if (r == 0) {
-            char  *k, *v;
-            size_t vl;
-            int    found = rados_omap_get_next(it, &k, &v, &vl) == 0 && k && vl >= RIDX_VAL_LEN;
-            if (found)
-                memcpy(out, v, RIDX_VAL_LEN);
-            rados_omap_get_end(it);
-            if (found)
-                return 0;
-        }
-        if (m == 1)
-            break;
-    }
-    return -ENOENT;
 }
 
 /* -------------------------------------------------------------- stat */
@@ -413,7 +274,7 @@ static int cmd_stat(int argc, char **argv)
         rindex_split(name, dir, sizeof dir);
         uint64_t nf = 0;
         rindex_read_nfrags(io, dir, &nf);
-        if (index_lookup(name, v) == 0) {
+        if (rindex_lookup(io, name, v) == 0) {
             uint64_t isz = rindex_get_le64(v + 1);
             char     t[32];
             fmt_time(t, sizeof t, rindex_get_le64(v + 17));
@@ -677,7 +538,7 @@ static int reshard_dir(const char *dir, rs_ctx_t *c)
         c->splits++;
         fprintf(stderr, "split %s%s to %" PRIu64 " fragments\n", dir[0] ? dir : "(top)", dir[0] ? "/" : "", n * 2);
     }
-    int r = walk_dir(dir, reshard_visit, c);
+    int r = rindex_walk(io, dir, reshard_visit, c);
     return r == -ENOENT ? 0 : r;
 }
 
@@ -785,11 +646,11 @@ static int check_dir(const char *dir, ck_ctx_t *c)
         return 0;
     c->frags += (long)n;
     for (uint64_t k = 0; k < n; k++) {
-        frag_rd_t f;
+        rindex_frag_rd_t f;
         memset(&f, 0, sizeof f);
         rindex_frag_oid(dir, k, f.oid);
         for (;;) {
-            if ((r = fr_fill(&f)) < 0)
+            if ((r = rindex_fr_fill(io, &f)) < 0)
                 return r;
             if (f.pos >= f.n)
                 break;
@@ -821,7 +682,7 @@ static int check_dir(const char *dir, ck_ctx_t *c)
                         rindex_get_le64(v + 1), size);
             }
         }
-        fr_free(&f);
+        rindex_fr_free(&f);
     }
     return 0;
 }

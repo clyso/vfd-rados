@@ -347,6 +347,176 @@ static inline RIDX_UNUSED int rindex_put_aio(rados_ioctx_t io, const char *name,
     return r;
 }
 
+/* ------------------------------------------------------------- reading */
+
+/* One fragment of a directory, read a page at a time. */
+typedef struct {
+    char           oid[RIDX_OIDLEN];
+    char           after[1024];
+    char         **keys;
+    unsigned char *vals; /* RIDX_VAL_LEN each */
+    int            n, pos, done;
+} rindex_frag_rd_t;
+
+static inline void rindex_fr_free(rindex_frag_rd_t *f)
+{
+    for (int i = 0; i < f->n; i++)
+        free(f->keys[i]);
+    free(f->keys);
+    free(f->vals);
+    f->keys = NULL;
+    f->vals = NULL;
+    f->n = f->pos = 0;
+}
+
+/* Make f->pos < f->n unless the fragment is exhausted. */
+static inline int rindex_fr_fill(rados_ioctx_t io, rindex_frag_rd_t *f)
+{
+    if (f->pos < f->n || f->done)
+        return 0;
+    rindex_fr_free(f);
+    rados_omap_iter_t it;
+    int               rval = 0;
+    unsigned char     more = 0;
+    rados_read_op_t   op   = rados_create_read_op();
+    rados_read_op_omap_get_vals2(op, f->after, "", 1000, &it, &more, &rval);
+    int r = rados_read_op_operate(op, io, f->oid, 0);
+    rados_release_read_op(op);
+    if (r == -ENOENT) {
+        f->done = 1;
+        return 0;
+    }
+    if (r < 0)
+        return r;
+    f->keys = malloc(1000 * sizeof *f->keys);
+    f->vals = calloc(1000, RIDX_VAL_LEN);
+    char  *key, *val;
+    size_t klen, vlen;
+    while (f->n < 1000 && rados_omap_get_next2(it, &key, &val, &klen, &vlen) == 0 && key) {
+        f->keys[f->n] = strndup(key, klen);
+        memcpy(f->vals + (size_t)f->n * RIDX_VAL_LEN, val, vlen < RIDX_VAL_LEN ? vlen : RIDX_VAL_LEN);
+        snprintf(f->after, sizeof f->after, "%s", f->keys[f->n]);
+        f->n++;
+    }
+    rados_omap_get_end(it);
+    if (!more || f->n == 0)
+        f->done = 1;
+    return 0;
+}
+
+typedef int (*rindex_visit_fn)(const char *path, const unsigned char *val, void *ctx);
+
+/* Visit the entries of directory dir in name order: a streaming merge of its
+ * fragments, a page of each in memory at a time. Duplicates (an entry being
+ * moved by a split) are visited once; fn returning < 0 stops the walk with
+ * that value, > 0 stops it with 0. -ENOENT if dir has no index. */
+static inline RIDX_UNUSED int rindex_walk(rados_ioctx_t io, const char *dir, rindex_visit_fn fn, void *ctx)
+{
+    uint64_t n = 0;
+    int      r = rindex_read_nfrags(io, dir, &n);
+    if (r < 0)
+        return r;
+    if (n == 0)
+        return -ENOENT;
+    rindex_frag_rd_t *fr = calloc(n, sizeof *fr);
+    for (uint64_t k = 0; k < n; k++)
+        rindex_frag_oid(dir, k, fr[k].oid);
+    for (;;) {
+        int best = -1;
+        for (uint64_t k = 0; k < n; k++) {
+            if ((r = rindex_fr_fill(io, &fr[k])) < 0)
+                goto out;
+            if (fr[k].pos < fr[k].n &&
+                (best < 0 || strcmp(fr[k].keys[fr[k].pos], fr[best].keys[fr[best].pos]) < 0))
+                best = (int)k;
+        }
+        if (best < 0)
+            break;
+        char path[2048];
+        char *key = fr[best].keys[fr[best].pos];
+        snprintf(path, sizeof path, "%s%s%s", dir, dir[0] ? "/" : "", key);
+        unsigned char val[RIDX_VAL_LEN];
+        memcpy(val, fr[best].vals + (size_t)fr[best].pos * RIDX_VAL_LEN, RIDX_VAL_LEN);
+        /* skip this key in every fragment (a split may hold it twice) */
+        char *dup = strdup(key);
+        for (uint64_t k = 0; k < n; k++)
+            if (fr[k].pos < fr[k].n && !strcmp(fr[k].keys[fr[k].pos], dup))
+                fr[k].pos++;
+        free(dup);
+        if ((r = fn(path, val, ctx)) != 0) {
+            if (r > 0)
+                r = 0;
+            goto out;
+        }
+    }
+    r = 0;
+out:
+    for (uint64_t k = 0; k < n; k++)
+        rindex_fr_free(&fr[k]);
+    free(fr);
+    return r;
+}
+
+/* An entry's index value; during a split it may still be in the old fragment. */
+static inline RIDX_UNUSED int rindex_lookup(rados_ioctx_t io, const char *name, unsigned char *out)
+{
+    char        dir[1024];
+    const char *base = rindex_split(name, dir, sizeof dir);
+    uint64_t    n    = 0;
+    int         r    = rindex_read_nfrags(io, dir, &n);
+    if (r < 0)
+        return r;
+    for (uint64_t m = n; m >= 1; m /= 2) {
+        char oid[RIDX_OIDLEN];
+        rindex_frag_oid(dir, rindex_frag_of(base, m), oid);
+        rados_omap_iter_t it;
+        int               rval    = 0;
+        const char       *keys[1] = {base};
+        rados_read_op_t   op      = rados_create_read_op();
+        rados_read_op_omap_get_vals_by_keys(op, keys, 1, &it, &rval);
+        r = rados_read_op_operate(op, io, oid, 0);
+        rados_release_read_op(op);
+        if (r == 0) {
+            char  *k, *v;
+            size_t vl;
+            int    found = rados_omap_get_next(it, &k, &v, &vl) == 0 && k && vl >= RIDX_VAL_LEN;
+            if (found)
+                memcpy(out, v, RIDX_VAL_LEN);
+            rados_omap_get_end(it);
+            if (found)
+                return 0;
+        }
+        if (m == 1)
+            break;
+    }
+    return -ENOENT;
+}
+
+/* Remove directory dir's own index: its entry in its parent and its
+ * fragments. The caller checks that it is empty. */
+static inline RIDX_UNUSED int rindex_rmdir(rados_ioctx_t io, const char *dir)
+{
+    uint64_t n = 0;
+    int      r = rindex_read_nfrags(io, dir, &n);
+    if (r < 0)
+        return r;
+    for (uint64_t k = n; k-- > 0;) { /* fragment 0, which holds nfrags, last */
+        char oid[RIDX_OIDLEN];
+        rindex_frag_oid(dir, k, oid);
+        if ((r = rados_remove(io, oid)) < 0 && r != -ENOENT)
+            return r;
+    }
+    uint64_t key = rindex_cache_key(io, dir);
+    pthread_mutex_lock(&rindex_cache_mu);
+    rindex_cache_t *s = rindex_cache_slot(key);
+    if (s->key == key) {
+        s->nfrags     = 0;
+        s->dir_listed = 0;
+    }
+    pthread_mutex_unlock(&rindex_cache_mu);
+    return dir[0] ? rindex_del(io, dir) : 0;
+}
+
 /* ---------------------------------------------------------------- splits */
 
 /* Number of keys in one fragment, counting no further than limit+1. */
